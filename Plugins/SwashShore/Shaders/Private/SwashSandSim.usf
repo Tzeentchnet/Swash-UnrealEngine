@@ -1,0 +1,160 @@
+// Copyright UnrealShore. Adapted from Zicore/swash (MIT) src/sim/sand/grid.wgsl & ground.wgsl.
+// Simulates sand wetness, swash marks (stranded foam lace), ground seepage, and dynamic sand height edits
+// with moisture-dependent angle-of-repose slumping.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/SwashShore/Private/SwashCommon.ush"
+
+#define SWASH_MAX_SAND_OPS 8
+
+uint GridSize;
+float Dx;
+float FrameDt;
+float SimTime;
+float SeaLevelMeters;
+uint ResetFlag;
+float2 SimOriginMeters;
+
+uint SandOpCount;
+float4 SandOpPosRadAmt[SWASH_MAX_SAND_OPS]; // xy = world m, z = radius m, w = delta m (+heap / -dig)
+
+Texture2D<float4> SandStateIn;     // R=wetness, G=swash mark, B=seepage (m/s), A=sand delta (m)
+Texture2D<float4> WaterStateTex;   // R=depth (m), G=u, B=v, A=bed
+Texture2D<float4> FoamTex;         // R=foam, G=bubbles, B=sand, A=wetline
+Texture2D<float> TerrainHeightTex; // static landscape height (m)
+SamplerState LinearClampSampler;
+
+RWTexture2D<float4> SandStateOut;
+
+[numthreads(8, 8, 1)]
+void CS_SandUpdate(uint3 Gid : SV_DispatchThreadID)
+{
+	if (Gid.x >= GridSize || Gid.y >= GridSize)
+	{
+		return;
+	}
+
+	int2 i = int2(Gid.xy);
+	float2 size = float2(GridSize, GridSize);
+	float2 uv = (float2(i) + 0.5f) / size;
+	float2 pWorld = SwashCellWorldMeters(i, Dx, size.x, SimOriginMeters);
+	float dt = clamp(FrameDt, 1e-4f, 0.05f);
+
+	float terrain = TerrainHeightTex.SampleLevel(LinearClampSampler, uv, 0.0f);
+	float4 water = WaterStateTex[i];
+	float4 foam = FoamTex[i];
+	float4 prev = SandStateIn[i];
+
+	if (ResetFlag != 0u)
+	{
+		float edge = terrain - SeaLevelMeters + 0.05f * SwashGradNoise(pWorld * 0.9f + 4.0f) + 0.02f * SwashGradNoise(pWorld * 3.1f);
+		float below = smoothstep(0.02f, -0.02f, terrain - SeaLevelMeters);
+		float initWet = max(0.74f * smoothstep(0.42f, 0.18f, edge), below);
+		SandStateOut[i] = float4(initWet, 0.0f, 0.0f, 0.0f);
+		return;
+	}
+
+	float wet = prev.x;
+	float swashMark = prev.y;
+	float delta = prev.w;
+
+	// Apply interactive sand edits (digging trenches, pouring sand heaps)
+	for (uint k = 0u; k < SandOpCount; ++k)
+	{
+		float4 op = SandOpPosRadAmt[k];
+		float2 d = pWorld - op.xy;
+		float r = length(d) / max(op.z, 0.05f);
+		if (r < 1.0f)
+		{
+			float profile = pow(1.0f - r * r, 2.0f);
+			delta += op.w * profile;
+		}
+	}
+
+	// Neighbor sand height for angle-of-repose slumping (wet sand stands steeper than dry sand)
+	float dE = SandStateIn[clamp(i + int2(1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))].w;
+	float dW = SandStateIn[clamp(i + int2(-1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))].w;
+	float dN = SandStateIn[clamp(i + int2(0, 1), int2(0, 0), int2(GridSize - 1, GridSize - 1))].w;
+	float dS = SandStateIn[clamp(i + int2(0, -1), int2(0, 0), int2(GridSize - 1, GridSize - 1))].w;
+
+	float tE = TerrainHeightTex[clamp(i + int2(1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))];
+	float tW = TerrainHeightTex[clamp(i + int2(-1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))];
+	float tN = TerrainHeightTex[clamp(i + int2(0, 1), int2(0, 0), int2(GridSize - 1, GridSize - 1))];
+	float tS = TerrainHeightTex[clamp(i + int2(0, -1), int2(0, 0), int2(GridSize - 1, GridSize - 1))];
+
+	float hC = terrain + delta;
+	float hAvg = 0.25f * ((tE + dE) + (tW + dW) + (tN + dN) + (tS + dS));
+	// Damp/wet sand cohesion allows ~52 deg walls vs ~32 deg dry repose
+	float maxSlope = lerp(0.62f, 1.25f, smoothstep(0.15f, 0.7f, wet)) * Dx;
+	float excessDiff = abs(hC - hAvg) - maxSlope;
+	if (excessDiff > 0.0f)
+	{
+		float slumpRate = (water.x > SWASH_DRY) ? 4.0f : 1.5f;
+		delta += sign(hAvg - hC) * min(excessDiff * 0.35f, excessDiff) * saturate(slumpRate * dt);
+	}
+	// Gentle wave-driven erosion/smoothing under breaking surf
+	float speed = length(water.yz);
+	if (water.x > 0.005f && speed > 0.4f)
+	{
+		delta += (hAvg - hC) * saturate(0.25f * speed * dt);
+	}
+	delta = clamp(delta, -1.8f, 1.8f);
+
+	// Wetness dynamics: rapid saturation under water, capillary spread from wet neighbors, patchy slow drainage
+	float wetE = SandStateIn[clamp(i + int2(1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))].x;
+	float wetW = SandStateIn[clamp(i + int2(-1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))].x;
+	float wetN = SandStateIn[clamp(i + int2(0, 1), int2(0, 0), int2(GridSize - 1, GridSize - 1))].x;
+	float wetS = SandStateIn[clamp(i + int2(0, -1), int2(0, 0), int2(GridSize - 1, GridSize - 1))].x;
+	float wetMaxNeighbor = max(max(wetE, wetW), max(wetN, wetS));
+
+	float patchNoise = clamp(0.5f + 0.42f * SwashGradNoise(pWorld * 1.3f + 7.0f) + 0.30f * SwashGradNoise(pWorld * 5.2f), 0.0f, 1.0f);
+	float localHeight = terrain + delta;
+	float waterTable = SeaLevelMeters + 0.08f; // capillary groundwater table near shore
+
+	if (water.x > 0.001f)
+	{
+		wet = lerp(wet, 1.0f, saturate(12.0f * dt));
+	}
+	else
+	{
+		// Capillary wicking
+		if (wetMaxNeighbor > wet + 0.05f)
+		{
+			wet += (wetMaxNeighbor - wet) * 0.45f * dt;
+		}
+		// Drainage toward groundwater equilibrium
+		float targetWet = smoothstep(0.32f, -0.04f, localHeight - waterTable + 0.05f * (patchNoise - 0.5f)) * 0.72f;
+		float dryRate = lerp(0.035f, 0.08f, patchNoise);
+		wet = lerp(wet, max(targetWet, 0.0f), saturate(dryRate * dt));
+	}
+	wet = saturate(wet);
+
+	// Swash mark: stranded foam lace & fine shell/debris line deposited when foamy water retreats
+	if (water.x > SWASH_DRY && water.x < 0.035f && foam.x > 0.06f)
+	{
+		swashMark = max(swashMark, saturate(foam.x * 1.35f));
+	}
+	else if (water.x > 0.05f)
+	{
+		// Deep turbulent water washes away old swash marks
+		swashMark *= exp(-1.8f * dt);
+	}
+	else
+	{
+		// Dry stranded swash mark persists for many wave cycles
+		swashMark *= exp(-0.025f * dt);
+	}
+
+	// Seepage (m/s): water infiltrates into unsaturated sand, and slowly exfiltrates below water table
+	float seepage = 0.0f;
+	if (water.x > SWASH_DRY)
+	{
+		seepage = -0.0025f * (1.0f - wet);
+	}
+	else if (localHeight < SeaLevelMeters - 0.02f)
+	{
+		seepage = 0.0012f * saturate(wet - 0.5f);
+	}
+
+	SandStateOut[i] = float4(wet, saturate(swashMark), seepage, delta);
+}

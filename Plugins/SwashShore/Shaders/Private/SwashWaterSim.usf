@@ -1,0 +1,263 @@
+// Copyright UnrealShore. Adapted from Zicore/swash (MIT) water.wgsl (Stelling & Duinmeijer 2003).
+// Shallow-water solver on a staggered Arakawa-C grid:
+// State: R = depth h (m), G = u velocity across +X face (m/s), B = v velocity across +Y face (m/s), A = effective bed (m).
+
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/SwashShore/Private/SwashCommon.ush"
+
+#define SWASH_MAX_IMPULSES 16
+
+uint GridSize;
+float Dx;
+float Dt;
+float FrameDt;
+float SimTime;
+float SeaLevelMeters;
+float Gravity;
+float Manning;
+float CalmViscosity;
+float RimMeters;
+float SwellGain;
+float ShelfDepth;
+float SeepGain;
+uint ResetFlag;
+float2 SimOriginMeters;
+
+uint ImpulseCount;
+float4 ImpulsePosRadLift[SWASH_MAX_IMPULSES]; // xy = world m, z = radius m, w = lift m
+float4 ImpulseVelFoam[SWASH_MAX_IMPULSES];    // xy = pushXY m/s, z = radial m/s, w = foam
+
+float4 SwellWaves[SWASH_SWELL_COUNT];
+float4 SwellAmps[SWASH_SWELL_COUNT];
+
+Texture2D<float4> WaterStateIn;
+RWTexture2D<float4> WaterStateOut;
+Texture2D<float> TerrainHeightTex; // static landscape height in meters
+Texture2D<float> SolidHeightTex;   // coastal boulders / solid top in meters (-1000 if none)
+Texture2D<float4> SandStateTex;    // R=wetness, G=swash mark, B=seepage (m/s), A=sand delta (m)
+SamplerState LinearClampSampler;
+
+float4 LoadWaterState(int2 i)
+{
+	int2 clamped = clamp(i, int2(0, 0), int2(GridSize - 1, GridSize - 1));
+	return WaterStateIn[clamped];
+}
+
+// ---------------------------------------------------------------------------
+// 1. Prepare: update effective bed (Landscape + SandDelta + Boulders), seepage, impulses, reset
+// ---------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void CS_WaterPrepare(uint3 Gid : SV_DispatchThreadID)
+{
+	if (Gid.x >= GridSize || Gid.y >= GridSize)
+	{
+		return;
+	}
+
+	int2 i = int2(Gid.xy);
+	float2 uv = (float2(i) + 0.5f) / float(GridSize);
+	float4 s = WaterStateIn[i];
+
+	float terrain = TerrainHeightTex.SampleLevel(LinearClampSampler, uv, 0.0f);
+	float4 sandState = SandStateTex.SampleLevel(LinearClampSampler, uv, 0.0f);
+	float sand = terrain + sandState.w;
+	float solidTop = SolidHeightTex.SampleLevel(LinearClampSampler, uv, 0.0f);
+
+	bool bOnStone = solidTop > sand + 0.01f;
+	float bed = bOnStone ? solidTop : sand;
+
+	if (ResetFlag != 0u)
+	{
+		s = float4(max(SeaLevelMeters - bed, 0.0f), 0.0f, 0.0f, bed);
+	}
+	else
+	{
+		float rate = 5.0f * max(FrameDt, 1e-4f);
+		s.w = clamp(bed, s.w - 20.0f * rate, s.w + rate);
+
+		// Ground seepage / stone film drying
+		if (bOnStone)
+		{
+			s.x = max(s.x - SWASH_STONE_DRYING * FrameDt * SeepGain * (1.0f - smoothstep(0.005f, 0.01f, s.x)), 0.0f);
+		}
+		else
+		{
+			s.x = max(s.x + sandState.z * FrameDt * SeepGain, 0.0f);
+		}
+
+		// Interactive water impulses (stone splash, wading, manual wave pulse)
+		float2 p = SwashCellWorldMeters(i, Dx, float(GridSize), SimOriginMeters);
+		for (uint k = 0u; k < ImpulseCount; ++k)
+		{
+			float4 a = ImpulsePosRadLift[k];
+			float4 b = ImpulseVelFoam[k];
+			float2 d = p - a.xy;
+			float r2 = dot(d, d) / max(a.z * a.z, 1e-4f);
+			if (r2 < 6.0f && s.x > 0.002f)
+			{
+				float w = exp(-r2);
+				s.x = max(s.x + a.w * w * min(1.0f, s.x / 0.05f), 0.0f);
+				float2 dir = (dot(d, d) > 1e-8f) ? normalize(d) : float2(0.0f, 0.0f);
+				float2 push = (b.xy + dir * b.z * sqrt(r2)) * w;
+				s.y += push.x;
+				s.z += push.y;
+			}
+		}
+	}
+
+	if (!isfinite(s.x) || !isfinite(s.y) || !isfinite(s.z) || !isfinite(s.w))
+	{
+		s = float4(max(SeaLevelMeters - bed, 0.0f), 0.0f, 0.0f, bed);
+	}
+
+	WaterStateOut[i] = s;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Momentum: upwind momentum advection, explicit pressure, Manning friction, CFL clamp
+// ---------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void CS_WaterMomentum(uint3 Gid : SV_DispatchThreadID)
+{
+	if (Gid.x >= GridSize || Gid.y >= GridSize)
+	{
+		return;
+	}
+
+	int2 i = int2(Gid.xy);
+	float4 C = LoadWaterState(i);
+	float4 E = LoadWaterState(i + int2(1, 0));
+	float4 W = LoadWaterState(i + int2(-1, 0));
+	float4 S = LoadWaterState(i + int2(0, 1));
+	float4 N = LoadWaterState(i + int2(0, -1));
+
+	if (C.x + E.x + S.x < SWASH_DRY)
+	{
+		WaterStateOut[i] = float4(C.x, 0.0f, 0.0f, C.w);
+		return;
+	}
+
+	float4 EE = LoadWaterState(i + int2(2, 0));
+	float4 SS = LoadWaterState(i + int2(0, 2));
+	float4 SE = LoadWaterState(i + int2(1, 1));
+	float4 NE = LoadWaterState(i + int2(1, -1));
+	float4 SW = LoadWaterState(i + int2(-1, 1));
+
+	float k = Dt / Dx;
+	float headC = C.x + C.w;
+
+	float qxW = SwashFaceDepth(W, C, W.y) * W.y;
+	float hE = SwashFaceDepth(C, E, C.y);
+	float qxC = hE * C.y;
+	float qxE = SwashFaceDepth(E, EE, E.y) * E.y;
+
+	float qzN = SwashFaceDepth(N, C, N.z) * N.z;
+	float hS = SwashFaceDepth(C, S, C.z);
+	float qzC = hS * C.z;
+	float qzS = SwashFaceDepth(S, SS, S.z) * S.z;
+
+	float qzE = SwashFaceDepth(E, SE, E.z) * E.z;
+	float qzNE = SwashFaceDepth(NE, E, NE.z) * NE.z;
+	float qxS = SwashFaceDepth(S, SE, S.y) * S.y;
+	float qxSW = SwashFaceDepth(SW, S, SW.y) * SW.y;
+
+	float calm = min(CalmViscosity, 0.07f * Dx * Dx / max(Dt, 1e-5f)) * Dt / (Dx * Dx);
+	float outC = qxC - qxW + qzC - qzN;
+	float outE = qxE - qxC + qzE - qzNE;
+	float outS = qxS - qxSW + qzS - qzC;
+
+	float u = 0.0f;
+	if (hE > SWASH_DRY)
+	{
+		float hm = max(0.5f * (C.x + E.x), 0.5f * hE);
+		float a = 0.5f * (qxW + qxC);
+		float b = 0.5f * (qxC + qxE);
+		float c = 0.5f * (qzN + qzNE);
+		float d = 0.5f * (qzC + qzE);
+		float adv = max(a, 0.0f) * (C.y - W.y) + min(b, 0.0f) * (E.y - C.y)
+		          + max(c, 0.0f) * (C.y - N.y) + min(d, 0.0f) * (S.y - C.y);
+		float headE = E.x + E.w;
+		u = C.y - k * adv / max(hm, 0.004f) - SwashFaceGravity(C, E, k, Gravity) * k * (headE - headC)
+		    + calm * smoothstep(0.015f, 0.12f, min(C.x, E.x)) * (outE - outC) / max(hm, 0.004f);
+
+		float vm = 0.25f * (C.z + E.z + N.z + NE.z);
+		float speed = sqrt(u * u + vm * vm);
+		float hf = max(hm, 0.002f);
+		u /= 1.0f + Dt * (Gravity * Manning * Manning * speed / pow(hf, 4.0f / 3.0f) + 3.0e-6f / (hf * hf));
+		float cap = min(lerp(SWASH_FLOW_COURANT_THIN, SWASH_FLOW_COURANT_DEEP, SwashDeepShare(hf)) / k, 3.2f * sqrt(Gravity * (hf + 0.02f)));
+		u = clamp(u, -cap, cap);
+	}
+
+	float v = 0.0f;
+	if (hS > SWASH_DRY)
+	{
+		float hm = max(0.5f * (C.x + S.x), 0.5f * hS);
+		float a = 0.5f * (qzN + qzC);
+		float b = 0.5f * (qzC + qzS);
+		float c = 0.5f * (qxW + qxSW);
+		float d = 0.5f * (qxC + qxS);
+		float adv = max(a, 0.0f) * (C.z - N.z) + min(b, 0.0f) * (S.z - C.z)
+		          + max(c, 0.0f) * (C.z - W.z) + min(d, 0.0f) * (E.z - C.z);
+		float headS = S.x + S.w;
+		v = C.z - k * adv / max(hm, 0.004f) - SwashFaceGravity(C, S, k, Gravity) * k * (headS - headC)
+		    + calm * smoothstep(0.015f, 0.12f, min(C.x, S.x)) * (outS - outC) / max(hm, 0.004f);
+
+		float um = 0.25f * (C.y + S.y + W.y + SW.y);
+		float speed = sqrt(v * v + um * um);
+		float hf = max(hm, 0.002f);
+		v /= 1.0f + Dt * (Gravity * Manning * Manning * speed / pow(hf, 4.0f / 3.0f) + 3.0e-6f / (hf * hf));
+		float cap = min(lerp(SWASH_FLOW_COURANT_THIN, SWASH_FLOW_COURANT_DEEP, SwashDeepShare(hf)) / k, 3.2f * sqrt(Gravity * (hf + 0.02f)));
+		v = clamp(v, -cap, cap);
+	}
+
+	int edge = int(GridSize) - 1;
+	if (i.x >= edge) { u = 0.0f; }
+	if (i.y >= edge) { v = 0.0f; }
+	if (!isfinite(u)) { u = 0.0f; }
+	if (!isfinite(v)) { v = 0.0f; }
+
+	WaterStateOut[i] = float4(C.x, u, v, C.w);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Continuity: volume update + cnoidal swell relaxation at offshore/deep rim
+// ---------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void CS_WaterContinuity(uint3 Gid : SV_DispatchThreadID)
+{
+	if (Gid.x >= GridSize || Gid.y >= GridSize)
+	{
+		return;
+	}
+
+	int2 i = int2(Gid.xy);
+	float4 C = LoadWaterState(i);
+	float4 E = LoadWaterState(i + int2(1, 0));
+	float4 S = LoadWaterState(i + int2(0, 1));
+	float4 W = LoadWaterState(i + int2(-1, 0));
+	float4 N = LoadWaterState(i + int2(0, -1));
+	if (i.x == 0) { W.y = 0.0f; }
+	if (i.y == 0) { N.z = 0.0f; }
+
+	float outFlux = SwashFaceDepth(C, E, C.y) * C.y - SwashFaceDepth(W, C, W.y) * W.y
+	              + SwashFaceDepth(C, S, C.z) * C.z - SwashFaceDepth(N, C, N.z) * N.z;
+	float4 s = C;
+	s.x = max(C.x - (Dt / Dx) * outFlux, 0.0f);
+
+	// Offshore & lateral relaxation zone: injects incoming cnoidal swells and absorbs outgoing reflections.
+	float2 pLocal = (float2(i) + 0.5f - 0.5f * float(GridSize)) * Dx;
+	float e = 0.5f * Dx * float(GridSize) - max(abs(pLocal.x), abs(pLocal.y));
+	if (e < RimMeters)
+	{
+		float q = saturate(1.0f - e / max(RimMeters, 1e-3f));
+		float f = (1.0f - exp(-Dt * 14.0f * q * q)) * smoothstep(0.1f, 0.6f, SeaLevelMeters - C.w);
+		float2 pWorld = SimOriginMeters + pLocal;
+		FSwashSeaSample sea = EvaluateCnoidalSwell(pWorld, SimTime, ShelfDepth, SwellGain, SwellWaves, SwellAmps);
+		s.x = lerp(s.x, max(SeaLevelMeters + sea.Height - s.w, 0.0f), f);
+		s.y = lerp(s.y, sea.Velocity.x, f);
+		s.z = lerp(s.z, sea.Velocity.y, f);
+	}
+
+	if (!isfinite(s.x)) { s.x = 0.0f; }
+	WaterStateOut[i] = s;
+}

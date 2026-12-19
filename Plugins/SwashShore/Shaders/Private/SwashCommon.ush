@@ -1,0 +1,190 @@
+// Copyright UnrealShore. Adapted from Zicore/swash (MIT) and Tessendorf (2004).
+// Shared constants, Stelling & Duinmeijer (2003) face operators, cnoidal swell evaluation, and noise helpers.
+
+#pragma once
+
+#define SWASH_DRY 0.0004f
+#define SWASH_STONE_DRYING 0.00005f
+#define SWASH_WAVE_COURANT 0.66f
+#define SWASH_FLOW_COURANT_THIN 0.45f
+#define SWASH_FLOW_COURANT_DEEP 0.30f
+#define SWASH_PI 3.14159265359f
+#define SWASH_TAU 6.28318530718f
+#define SWASH_SWELL_COUNT 12
+#define SWASH_SWELL_HARMONICS 6
+#define SWASH_SWELL_PEAK_Q 0.15f
+
+float SwashDeepShare(float h)
+{
+	return smoothstep(0.6f, 1.5f, h);
+}
+
+// Upwinded face depth (Stelling & Duinmeijer 2003): handles dry/wet transitions and submerged obstacles.
+float SwashFaceDepth(float4 a, float4 b, float vel)
+{
+	float bed = max(a.w, b.w);
+	float za = a.x + a.w;
+	float zb = b.x + b.w;
+	float up = (vel > 0.0f) ? za : ((vel < 0.0f) ? zb : max(za, zb));
+	return max(up - bed, 0.0f);
+}
+
+// CFL-safe gravity on a face so sudden deep floods do not violate the gravity-wave Courant limit.
+float SwashFaceGravity(float4 a, float4 b, float k, float g)
+{
+	float h = max(max(a.x + a.w, b.x + b.w) - max(a.w, b.w), 1e-4f);
+	return min(g, (SWASH_WAVE_COURANT * SWASH_WAVE_COURANT) / (max(k * k * h, 1e-6f)));
+}
+
+float2 SwashCellWorldMeters(int2 i, float dx, float n, float2 originMeters)
+{
+	return originMeters + (float2(i) + 0.5f - 0.5f * n) * dx;
+}
+
+float SwashHash21(float2 p)
+{
+	float3 p3 = frac(float3(p.xyx) * 0.1031f);
+	p3 += dot(p3, p3.yzx + 33.33f);
+	return frac((p3.x + p3.y) * p3.z);
+}
+
+float2 SwashHash22(float2 p)
+{
+	float3 p3 = frac(float3(p.xyx) * float3(0.1031f, 0.1030f, 0.0973f));
+	p3 += dot(p3, p3.yzx + 33.33f);
+	return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+float SwashGradNoise(float2 p)
+{
+	float2 i = floor(p);
+	float2 f = frac(p);
+	float2 u = f * f * (3.0f - 2.0f * f);
+
+	float2 g00 = SwashHash22(i + float2(0.0f, 0.0f)) * 2.0f - 1.0f;
+	float2 g10 = SwashHash22(i + float2(1.0f, 0.0f)) * 2.0f - 1.0f;
+	float2 g01 = SwashHash22(i + float2(0.0f, 1.0f)) * 2.0f - 1.0f;
+	float2 g11 = SwashHash22(i + float2(1.0f, 1.0f)) * 2.0f - 1.0f;
+
+	float n00 = dot(g00, f - float2(0.0f, 0.0f));
+	float n10 = dot(g10, f - float2(1.0f, 0.0f));
+	float n01 = dot(g01, f - float2(0.0f, 1.0f));
+	float n11 = dot(g11, f - float2(1.0f, 1.0f));
+
+	return lerp(lerp(n00, n10, u.x), lerp(n01, n11, u.x), u.y);
+}
+
+// Cnoidal swell harmonic weights from Ursell number U = H * L^2 / d^3 (Zicore/swash seaSample.ts / longwaves.ts).
+void SwashCnoidalHarmonics(float height, float k, float depth, out float weights[SWASH_SWELL_HARMONICS])
+{
+	float L = SWASH_TAU / max(k, 1e-4f);
+	float d = max(depth, 0.25f);
+	float U = (height * L * L) / (d * d * d);
+	float t = saturate((U - 10.0f) / 30.0f);
+	float blend = t * t * (3.0f - 2.0f * t);
+	float q = min((U / 210.0f) * (1.0f - blend) + exp((-2.0f * SWASH_PI * SWASH_PI) / sqrt(3.0f * max(U, 1e-4f))) * blend, SWASH_SWELL_PEAK_Q);
+
+	float oddSum = 0.0f;
+	float qPow = 1.0f;
+	float q2 = q * q;
+	[unroll]
+	for (int n = 1; n <= SWASH_SWELL_HARMONICS; ++n)
+	{
+		float q2n = pow(max(q, 1e-6f), 2.0f * float(n));
+		float w = (float(n) * qPow * (1.0f - q2)) / max(1.0f - q2n, 1e-5f);
+		weights[n - 1] = w;
+		if ((n & 1) == 1)
+		{
+			oddSum += w;
+		}
+		qPow *= q;
+	}
+	float invOdd = 1.0f / max(oddSum, 1e-5f);
+	[unroll]
+	for (int m = 0; m < SWASH_SWELL_HARMONICS; ++m)
+	{
+		weights[m] *= invOdd;
+	}
+}
+
+// Evaluates the 12-component cnoidal swell height (m) and depth-averaged orbital velocity (m/s) at world XY (m).
+struct FSwashSeaSample
+{
+	float Height;
+	float2 Velocity;
+};
+
+FSwashSeaSample EvaluateCnoidalSwell(
+	float2 WorldMeters,
+	float Time,
+	float ShelfDepth,
+	float SwellGain,
+	float4 SwellWaves[SWASH_SWELL_COUNT],
+	float4 SwellAmps[SWASH_SWELL_COUNT])
+{
+	FSwashSeaSample Result;
+	Result.Height = 0.0f;
+	Result.Velocity = float2(0.0f, 0.0f);
+
+	if (SwellGain <= 1e-5f)
+	{
+		return Result;
+	}
+
+	// Sum linear components into local complex envelope for cnoidal shaping (carrying wave = component 0).
+	float sumC = 0.0f;
+	float sumS = 0.0f;
+	float velC = 0.0f;
+	float velS = 0.0f;
+	float2 dirSumC = float2(0.0f, 0.0f);
+	float2 dirSumS = float2(0.0f, 0.0f);
+
+	float2 k0 = SwellWaves[0].xy;
+	float phase0 = dot(k0, WorldMeters) - SwellWaves[0].z * Time + SwellWaves[0].w;
+
+	[unroll]
+	for (int i = 0; i < SWASH_SWELL_COUNT; ++i)
+	{
+		float4 w = SwellWaves[i]; // kx, ky, omega, phase0
+		float4 a = SwellAmps[i];  // amp, speedFactor (c/h), dirX, dirY
+		float phase = dot(w.xy, WorldMeters) - w.z * Time + w.w;
+		float rel = phase - phase0;
+		float c = cos(rel);
+		float s = sin(rel);
+		float amp = a.x * SwellGain;
+		sumC += amp * c;
+		sumS += amp * s;
+		float vAmp = amp * a.y;
+		dirSumC += a.zw * (vAmp * c);
+		dirSumS += a.zw * (vAmp * s);
+	}
+
+	float localAmp = sqrt(sumC * sumC + sumS * sumS);
+	if (localAmp < 1e-6f)
+	{
+		return Result;
+	}
+
+	float localPhase = phase0 + atan2(sumS, sumC);
+	float kCarry = max(length(k0), 0.05f);
+	float weights[SWASH_SWELL_HARMONICS];
+	SwashCnoidalHarmonics(2.0f * localAmp, kCarry, ShelfDepth, weights);
+
+	float eta = 0.0f;
+	float uShape = 0.0f;
+	[unroll]
+	for (int n = 1; n <= SWASH_SWELL_HARMONICS; ++n)
+	{
+		float cn = cos(float(n) * localPhase);
+		eta += weights[n - 1] * cn;
+		uShape += weights[n - 1] * cn;
+	}
+
+	Result.Height = localAmp * eta;
+	// Orbital velocity aligned with local energy transport direction.
+	float2 meanVelDir = float2(
+		(dirSumC.x * sumC + dirSumS.x * sumS) / max(localAmp * localAmp, 1e-6f),
+		(dirSumC.y * sumC + dirSumS.y * sumS) / max(localAmp * localAmp, 1e-6f));
+	Result.Velocity = meanVelDir * (localAmp * uShape);
+	return Result;
+}

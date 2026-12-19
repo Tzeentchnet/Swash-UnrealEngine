@@ -1,0 +1,278 @@
+// Copyright UnrealShore. Adapted from Zicore/swash (MIT) surf.wgsl.
+// Computes breaking bore detection, obstacle splash, foam advection & decay, dual-phase drifting foam UVs,
+// rock/solid waterline climb, and writes SurfaceRT & FoamRT for Unreal Water & Landscape materials.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/SwashShore/Private/SwashCommon.ush"
+
+#define SWASH_MAX_IMPULSES 16
+
+uint GridSize;
+float Dx;
+float FrameDt;
+float SimTime;
+float SeaLevelMeters;
+float Gravity;
+float FoamGain;
+float FoamLife;
+uint DriftResetMask;
+float DriftCycle;
+uint ResetFlag;
+float2 SimOriginMeters;
+
+uint ImpulseCount;
+float4 ImpulsePosRadLift[SWASH_MAX_IMPULSES];
+float4 ImpulseVelFoam[SWASH_MAX_IMPULSES];
+
+Texture2D<float4> WaterStateTex;
+Texture2D<float4> FoamInTex;
+Texture2D<float4> DriftInTex;
+Texture2D<float> TerrainHeightTex;
+Texture2D<float> SolidHeightTex;
+Texture2D<float4> SandStateTex;
+SamplerState LinearClampSampler;
+
+RWTexture2D<float4> FoamOutTex;
+RWTexture2D<float4> DriftOutTex;
+RWTexture2D<float4> SurfaceOutTex; // R = WorldWaterZ (cm), G = WaterDepth (m), B = NormalX, A = NormalY
+RWTexture2D<float4> FoamRenderOutTex; // R = SurfaceFoam, G = SubsurfaceBubbles, B = SuspendedSand, A = WetlineZ (cm)
+
+float4 AtWater(int2 i)
+{
+	return WaterStateTex[clamp(i, int2(0, 0), int2(GridSize - 1, GridSize - 1))];
+}
+
+// Catmull-Rom 9-tap bilinear sharp advection keeps foam lace crisp as it travels.
+float4 SampleSharp(Texture2D<float4> tex, float2 uv, float2 size)
+{
+	float2 p = uv * size - 0.5f;
+	float2 i = floor(p);
+	float2 f = p - i;
+	float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+	float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+	float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+	float2 w3 = f * f * (-0.5f + 0.5f * f);
+	float2 w12 = w1 + w2;
+	float2 a = (i - 0.5f) / size;
+	float2 b = (i + 0.5f + w2 / max(w12, 1e-5f)) / size;
+	float2 c = (i + 2.5f) / size;
+
+	float4 r = tex.SampleLevel(LinearClampSampler, float2(a.x, a.y), 0.0f) * w0.x * w0.y;
+	r += tex.SampleLevel(LinearClampSampler, float2(b.x, a.y), 0.0f) * w12.x * w0.y;
+	r += tex.SampleLevel(LinearClampSampler, float2(c.x, a.y), 0.0f) * w3.x * w0.y;
+	r += tex.SampleLevel(LinearClampSampler, float2(a.x, b.y), 0.0f) * w0.x * w12.y;
+	r += tex.SampleLevel(LinearClampSampler, float2(b.x, b.y), 0.0f) * w12.x * w12.y;
+	r += tex.SampleLevel(LinearClampSampler, float2(c.x, b.y), 0.0f) * w3.x * w12.y;
+	r += tex.SampleLevel(LinearClampSampler, float2(a.x, c.y), 0.0f) * w0.x * w3.y;
+	r += tex.SampleLevel(LinearClampSampler, float2(b.x, c.y), 0.0f) * w12.x * w3.y;
+	r += tex.SampleLevel(LinearClampSampler, float2(c.x, c.y), 0.0f) * w3.x * w3.y;
+	return r;
+}
+
+[numthreads(8, 8, 1)]
+void CS_SurfFoam(uint3 Gid : SV_DispatchThreadID)
+{
+	if (Gid.x >= GridSize || Gid.y >= GridSize)
+	{
+		return;
+	}
+
+	int2 i = int2(Gid.xy);
+	float2 size = float2(GridSize, GridSize);
+	float2 uv = (float2(i) + 0.5f) / size;
+	float dt = clamp(FrameDt, 1e-4f, 0.05f);
+
+	float4 C = AtWater(i);
+	float4 E = AtWater(i + int2(1, 0));
+	float4 W = AtWater(i + int2(-1, 0));
+	float4 So = AtWater(i + int2(0, 1));
+	float4 No = AtWater(i + int2(0, -1));
+
+	float2 vel = 0.5f * float2(W.y + C.y, No.z + C.z);
+	float h = C.x;
+	float speed = length(vel);
+
+	// Rate of surface rise vs local gravity wave celerity identifies breaking bores vs smooth swell.
+	float rise = -(SwashFaceDepth(C, E, C.y) * C.y - SwashFaceDepth(W, C, W.y) * W.y
+	             + SwashFaceDepth(C, So, C.z) * C.z - SwashFaceDepth(No, C, No.z) * No.z) / Dx;
+	float celerity = sqrt(Gravity * max(h, 0.03f));
+	float z = C.x + C.w;
+
+	// Surface slope across wet neighbors only
+	float zx = ((E.x > SWASH_DRY) ? (E.x + E.w) : z) - ((W.x > SWASH_DRY) ? (W.x + W.w) : z);
+	float zy = ((So.x > SWASH_DRY) ? (So.x + So.w) : z) - ((No.x > SWASH_DRY) ? (No.x + No.w) : z);
+	float steep = length(float2(zx, zy)) / (2.0f * Dx);
+
+	float breaking = smoothstep(0.14f, 0.44f, rise / celerity) * smoothstep(0.12f, 0.38f, steep) * smoothstep(0.006f, 0.045f, h);
+	// Fade breaking generation smoothly near the outer/lateral simulation boundaries so no rectangular box edge forms
+	float2 pLocalM = SwashCellWorldMeters(i, Dx, size.x, float2(0.0f, 0.0f));
+	float halfDomainM = 0.5f * Dx * size.x;
+	float edgeMarginM = min(halfDomainM - abs(pLocalM.x), halfDomainM - abs(pLocalM.y));
+	breaking *= smoothstep(2.0f, 14.0f, edgeMarginM);
+
+	// Water impacting a solid boulder/cliff
+	float into = max(max(W.y, 0.0f) * smoothstep(0.02f, 0.10f, E.w - z), max(-C.y, 0.0f) * smoothstep(0.02f, 0.10f, W.w - z))
+	           + max(max(No.z, 0.0f) * smoothstep(0.02f, 0.10f, So.w - z), max(-C.z, 0.0f) * smoothstep(0.02f, 0.10f, No.w - z));
+	float slam = smoothstep(0.40f, 1.5f, into) * smoothstep(0.01f, 0.05f, h);
+
+	// Advancing swash bore tip over dry sand
+	float dryNear = float(E.x < SWASH_DRY) + float(W.x < SWASH_DRY) + float(So.x < SWASH_DRY) + float(No.x < SWASH_DRY);
+	float tip = (dryNear > 0.5f && h > SWASH_DRY && rise > 0.0f) ? smoothstep(0.22f, 0.85f, speed) : 0.0f;
+
+	float2 surfaceVel = vel * (1.0f + 0.15f * breaking);
+	float2 backUv = uv - surfaceVel * dt / (Dx * size.x);
+	float4 f = max(SampleSharp(FoamInTex, backUv, size), float4(0.0f, 0.0f, 0.0f, 0.0f));
+
+	// Foam accumulation from convergence, breaking bores, solid slams, and advancing swash tip
+	float div = (C.y - W.y + C.z - No.z) / Dx;
+	f.x *= 1.0f - clamp(div * dt, -0.10f, 0.10f) * smoothstep(0.0f, 0.01f, h);
+	f.x += (breaking * FoamGain * 9.5f + slam * 2.5f + tip * 1.9f) * dt;
+	f.y += (breaking * 5.2f + slam * 1.7f) * dt;
+	// Suspended sand stirred up in shallow fast surf
+	f.z += smoothstep(0.32f, 1.4f, speed) * smoothstep(0.65f, 0.03f, h) * smoothstep(SWASH_DRY, 0.01f, h) * 1.15f * dt;
+
+	// Impulses add foam directly
+	float2 pWorld = SwashCellWorldMeters(i, Dx, size.x, SimOriginMeters);
+	for (uint k = 0u; k < ImpulseCount; ++k)
+	{
+		float4 a = ImpulsePosRadLift[k];
+		float4 b = ImpulseVelFoam[k];
+		float2 d = pWorld - a.xy;
+		float r2 = dot(d, d) / max(a.z * a.z, 1e-4f);
+		if (r2 < 6.0f && h > 0.002f)
+		{
+			float w = exp(-r2);
+			f.x += b.w * w;
+			f.y += b.w * w * 0.7f;
+		}
+	}
+
+	// Non-linear thick-to-lace foam decay
+	float pace = (5.5f / max(FoamLife, 0.5f)) * lerp(2.0f, 1.0f, smoothstep(0.0f, 0.05f, h));
+	f.x = min(f.x, 2.0f);
+	f.x = f.x * exp(-dt * pace * (0.11f + 0.45f * f.x)) - 0.012f * dt;
+	f.y = min(f.y, 1.5f) * exp(-dt / 1.6f);
+	f.z = min(f.z, 1.0f) * exp(-dt / lerp(1.2f, 5.0f, smoothstep(0.02f, 0.5f, h)));
+	f = max(f, float4(0.0f, 0.0f, 0.0f, 0.0f));
+
+	// Solid/rock wetline climb height (m)
+	float ground = TerrainHeightTex.SampleLevel(LinearClampSampler, uv, 0.0f) + SandStateTex.SampleLevel(LinearClampSampler, uv, 0.0f).w;
+	float solidTop = SolidHeightTex.SampleLevel(LinearClampSampler, uv, 0.0f);
+	bool bSolid = solidTop > ground + 0.01f && h < 0.004f;
+
+	float lineAvg = 0.0f;
+	float3 aroundSum = float3(0.0f, 0.0f, 0.0f);
+	float aroundWeight = 0.0f;
+	[unroll]
+	for (int oy = -1; oy <= 1; ++oy)
+	{
+		[unroll]
+		for (int ox = -1; ox <= 1; ++ox)
+		{
+			float4 q = FoamInTex[clamp(i + int2(ox, oy), int2(0, 0), int2(GridSize - 1, GridSize - 1))];
+			float wCell = (AtWater(i + int2(ox, oy)).x > SWASH_DRY) ? 1.0f : 0.02f;
+			aroundSum += q.xyz * wCell;
+			aroundWeight += wCell;
+			lineAvg += q.w / 9.0f;
+		}
+	}
+
+	if (bSolid)
+	{
+		f.xyz = aroundSum / max(aroundWeight, 1e-4f);
+		f.w = lineAvg;
+	}
+	else
+	{
+		float climb = min((speed * speed) / (2.0f * Gravity) * 2.0f + 0.35f * slam + 0.15f * breaking, 0.7f);
+		f.w = max(lerp(FoamInTex[i].w, lineAvg, 0.2f) - 0.004f * dt, ground);
+		if (h > 0.004f)
+		{
+			f.w = max(f.w, z + climb);
+		}
+	}
+
+	if (ResetFlag != 0u)
+	{
+		f = float4(0.0f, 0.0f, 0.0f, ground);
+	}
+
+	// Dual-phase drifting texture coordinates for cellular foam lace advection
+	float2 driftBack = uv - vel * dt / (Dx * size.x);
+	float4 dPrev = DriftInTex.SampleLevel(LinearClampSampler, driftBack, 0.0f);
+	float4 dNext = dPrev + float4(vel, vel) * dt;
+	bool bDry = (h < SWASH_DRY) && !bSolid && (ResetFlag == 0u);
+	if ((DriftResetMask & 1u) != 0u && !bDry)
+	{
+		dNext.xy = float2(DriftCycle, 0.0f);
+	}
+	if ((DriftResetMask & 2u) != 0u && !bDry)
+	{
+		dNext.zw = float2(DriftCycle, 0.0f);
+	}
+	if (ResetFlag != 0u)
+	{
+		dNext = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	}
+
+	FoamOutTex[i] = f;
+	DriftOutTex[i] = dNext;
+}
+
+// ---------------------------------------------------------------------------
+// Compose final UE-ready render targets (SurfaceRT in cm & FoamRT)
+// ---------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void CS_ComposeSurface(uint3 Gid : SV_DispatchThreadID)
+{
+	if (Gid.x >= GridSize || Gid.y >= GridSize)
+	{
+		return;
+	}
+
+	int2 i = int2(Gid.xy);
+	float4 C = AtWater(i);
+	float4 E = AtWater(i + int2(1, 0));
+	float4 W = AtWater(i + int2(-1, 0));
+	float4 S = AtWater(i + int2(0, 1));
+	float4 N = AtWater(i + int2(0, -1));
+
+	// Lightly smooth wet water surface height to eliminate single-cell stair-stepping on bores
+	float hC = C.x;
+	float zC = C.x + C.w;
+	float zAvg = zC;
+	float wSum = 1.0f;
+
+	float4 neighbors[4] = { E, W, S, N };
+	[unroll]
+	for (int k = 0; k < 4; ++k)
+	{
+		if (neighbors[k].x > SWASH_DRY)
+		{
+			zAvg += (neighbors[k].x + neighbors[k].w) * 0.35f;
+			wSum += 0.35f;
+		}
+	}
+	float smoothZ = zAvg / wSum;
+
+	// Surface normal from smoothed wet heights
+	float zE = (E.x > SWASH_DRY) ? (E.x + E.w) : smoothZ;
+	float zW = (W.x > SWASH_DRY) ? (W.x + W.w) : smoothZ;
+	float zS = (S.x > SWASH_DRY) ? (S.x + S.w) : smoothZ;
+	float zN = (N.x > SWASH_DRY) ? (N.x + N.w) : smoothZ;
+
+	float dzdx = (zE - zW) / (2.0f * Dx);
+	float dzdy = (zS - zN) / (2.0f * Dx);
+	float3 normal = normalize(float3(-dzdx, -dzdy, 1.0f));
+
+	// Push dry cells cleanly below lowest neighbor bed so concave Landscape trenches never poke dry water triangles up
+	float shoreBlend = smoothstep(0.001f, 0.012f, hC);
+	float minBed = min(C.w, min(min(E.w, W.w), min(S.w, N.w)));
+	float dryDropZ = (minBed - 0.16f) * 100.0f;
+	float outWaterZ_cm = lerp(dryDropZ, smoothZ * 100.0f, shoreBlend);
+
+	SurfaceOutTex[i] = float4(outWaterZ_cm, hC, normal.x, normal.y);
+
+	float4 foam = FoamInTex[i];
+	FoamRenderOutTex[i] = float4(foam.x, foam.y, foam.z, foam.w * 100.0f);
+}

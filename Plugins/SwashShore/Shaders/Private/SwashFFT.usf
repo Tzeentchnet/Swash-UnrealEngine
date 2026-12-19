@@ -1,0 +1,305 @@
+// Copyright UnrealShore. Adapted from Tessendorf (2004) "Simulating Ocean Water" & Zicore/swash Elfouhaily/JONSWAP spectrum.
+// Generates 256x256 tileable FFT wind-wave displacement, Jacobian folding, and normals.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/SwashShore/Private/SwashCommon.ush"
+
+#define FFT_SIZE 256
+#define LOG2_FFT 8
+
+uint GridSize;
+float PatchSizeMeters;
+float Gravity;
+float WindSpeed;
+float WindDirRad;
+float FetchMeters;
+float WaterDepthMeters;
+float ChoppyScale;
+float TimeSeconds;
+
+RWTexture2D<float4> OutH0Tex;        // rg = h0(k), ba = h0*(-k)
+Texture2D<float4> InH0Tex;
+
+RWTexture2D<float4> OutFreqHTex;     // rg = H(k,t)
+RWTexture2D<float4> OutFreqDxTex;    // rg = Dx(k,t)
+RWTexture2D<float4> OutFreqDyTex;    // rg = Dy(k,t)
+
+Texture2D<float4> InFreqHTex;
+Texture2D<float4> InFreqDxTex;
+Texture2D<float4> InFreqDyTex;
+
+RWTexture2D<float4> OutTempHTex;
+RWTexture2D<float4> OutTempDxTex;
+RWTexture2D<float4> OutTempDyTex;
+
+Texture2D<float4> InTempHTex;
+Texture2D<float4> InTempDxTex;
+Texture2D<float4> InTempDyTex;
+
+RWTexture2D<float4> OutDisplacementTex; // R=Dx, G=Dy, B=Dz(height), A=Jacobian
+RWTexture2D<float4> OutNormalTex;       // R=Nx, G=Ny, B=Nz, A=Whitecap
+
+Texture2D<float4> InDisplacementTex;
+
+float2 ComplexMul(float2 a, float2 b)
+{
+	return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+float2 GaussianRandom(uint2 id)
+{
+	float2 u = max(SwashHash22(float2(id) + 0.137f), float2(1e-5f, 1e-5f));
+	float r = sqrt(-2.0f * log(u.x));
+	float theta = SWASH_TAU * u.y;
+	return float2(r * cos(theta), r * sin(theta));
+}
+
+// Elfouhaily-inspired JONSWAP + capillary curvature spectrum + directional spreading.
+float EvaluateWaveSpectrum(float2 kVec)
+{
+	float k = length(kVec);
+	if (k < 1e-4f)
+	{
+		return 0.0f;
+	}
+
+	float U10 = max(WindSpeed, 0.5f);
+	float k0 = Gravity / (U10 * U10);
+	float reach = max(k0 * FetchMeters, 1.0f);
+	float inverseAge = clamp(0.84f * pow(tanh(pow(reach / 2.2e4f, 0.4f)), -0.75f), 0.84f, 5.0f);
+	float kPeak = k0 * inverseAge * inverseAge;
+
+	float ratio = k / max(kPeak, 1e-5f);
+	float root = sqrt(ratio);
+	float rollOff = exp(-1.25f / max(ratio * ratio, 1e-5f));
+	if (rollOff < 1e-10f)
+	{
+		return 0.0f;
+	}
+
+	float gamma = (inverseAge < 1.0f) ? 1.7f : (1.7f + 6.0f * log10(inverseAge));
+	float sigma = 0.08f * (1.0f + 4.0f / (inverseAge * inverseAge * inverseAge));
+	float peaked = pow(gamma, exp(-pow(root - 1.0f, 2.0f) / (2.0f * sigma * sigma)));
+
+	float kMinSpeed = 370.0f;
+	float cMinSpeed = 0.23f;
+	float c = sqrt((Gravity / k) * (1.0f + pow(k / kMinSpeed, 2.0f)));
+	float cPeak = sqrt(Gravity / max(kPeak, 1e-5f));
+	float longLevel = 0.006f * sqrt(inverseAge);
+	float shortLevel = 0.0028f * clamp(U10 / 6.0f, 0.3f, 2.0f);
+
+	float longPart = 0.5f * longLevel * (cPeak / c) * exp(-(inverseAge / sqrt(10.0f)) * max(root - 1.0f, 0.0f));
+	float shortPart = 0.5f * shortLevel * (cMinSpeed / c) * exp(-0.25f * pow(k / kMinSpeed - 1.0f, 2.0f));
+
+	// Kitaigorodskii finite-depth factor
+	float wDepth = sqrt(k * WaterDepthMeters * tanh(min(k * WaterDepthMeters, 20.0f)));
+	float depthFactor = (wDepth >= 2.0f) ? 1.0f : ((wDepth <= 1.0f) ? (0.5f * wDepth * wDepth) : (1.0f - 0.5f * pow(2.0f - wDepth, 2.0f)));
+
+	// Directional spreading (downwind cosine power)
+	float2 windDir = float2(cos(WindDirRad), sin(WindDirRad));
+	float cosTheta = dot(kVec / k, windDir);
+	float halfCos = max(0.5f * (1.0f + cosTheta), 0.0f);
+	float sExp = 2.0f + 6.0f * exp(-0.5f * pow(max(ratio - 1.0f, 0.0f), 2.0f));
+	float spread = pow(halfCos, sExp) * (sExp + 1.0f) / SWASH_PI;
+
+	// Omnidirectional variance density S(k) = B(k) / k^3, area density S(k)/k = B(k)/k^4
+	float B = rollOff * peaked * (longPart + shortPart) * depthFactor;
+	return (B / (k * k * k * k)) * spread;
+}
+
+float2 GetKVector(uint2 id)
+{
+	int2 centered = int2(id) - int2(FFT_SIZE / 2, FFT_SIZE / 2);
+	return float2(centered) * (SWASH_TAU / PatchSizeMeters);
+}
+
+[numthreads(8, 8, 1)]
+void CS_InitSpectrum(uint3 Gid : SV_DispatchThreadID)
+{
+	if (Gid.x >= FFT_SIZE || Gid.y >= FFT_SIZE)
+	{
+		return;
+	}
+
+	float dk = SWASH_TAU / PatchSizeMeters;
+	float2 k = GetKVector(Gid.xy);
+	float2 kNeg = -k;
+
+	float Spos = EvaluateWaveSpectrum(k);
+	float Sneg = EvaluateWaveSpectrum(kNeg);
+
+	float2 g1 = GaussianRandom(Gid.xy);
+	uint2 negId = (uint2(FFT_SIZE, FFT_SIZE) - Gid.xy) & (FFT_SIZE - 1);
+	float2 g2 = GaussianRandom(negId);
+
+	float2 h0Pos = g1 * sqrt(0.25f * Spos * dk * dk);
+	float2 h0Neg = g2 * sqrt(0.25f * Sneg * dk * dk);
+	h0Neg.y = -h0Neg.y; // conjugate h0*(-k)
+
+	OutH0Tex[Gid.xy] = float4(h0Pos, h0Neg);
+}
+
+[numthreads(8, 8, 1)]
+void CS_UpdateSpectrum(uint3 Gid : SV_DispatchThreadID)
+{
+	if (Gid.x >= FFT_SIZE || Gid.y >= FFT_SIZE)
+	{
+		return;
+	}
+
+	float2 kVec = GetKVector(Gid.xy);
+	float k = length(kVec);
+	float omega = sqrt(Gravity * k * (1.0f + pow(k / 370.0f, 2.0f)) * tanh(min(k * WaterDepthMeters, 20.0f)));
+
+	float4 h0 = InH0Tex[Gid.xy];
+	float c = cos(omega * TimeSeconds);
+	float s = sin(omega * TimeSeconds);
+
+	float2 hPos = ComplexMul(h0.xy, float2(c, s));
+	float2 hNeg = ComplexMul(h0.zw, float2(c, -s));
+	float2 hkt = hPos + hNeg;
+
+	// Choppy horizontal displacement D(k,t) = -i * (k / |k|) * h(k,t)
+	float2 kNorm = (k > 1e-5f) ? (kVec / k) : float2(0.0f, 0.0f);
+	float2 iHkt = float2(hkt.y, -hkt.x); // -i * h(k,t)
+	float2 dxkt = iHkt * kNorm.x;
+	float2 dykt = iHkt * kNorm.y;
+
+	// Shift frequency origin to (0,0) for standard DFT and apply (-1)^(x+y) centering on inverse transform.
+	OutFreqHTex[Gid.xy] = float4(hkt, 0.0f, 0.0f);
+	OutFreqDxTex[Gid.xy] = float4(dxkt, 0.0f, 0.0f);
+	OutFreqDyTex[Gid.xy] = float4(dykt, 0.0f, 0.0f);
+}
+
+// Stockham 256-point Radix-2 1D IFFT in groupshared memory.
+groupshared float2 GsPing[3][FFT_SIZE];
+groupshared float2 GsPong[3][FFT_SIZE];
+
+void RunStockhamRowIFFT(uint tid, uint row, bool bVertical)
+{
+	uint2 coord = bVertical ? uint2(row, tid) : uint2(tid, row);
+	// Center k-space shift: multiply input by (-1)^tid if not shifted, or handle post-sign (-1)^(x+y).
+	// Since GetKVector shifted k=0 to N/2, multiply by (-1)^(tid) on input to unshift k=0 to index 0!
+	float unshift = ((tid & 1u) == 1u) ? -1.0f : 1.0f;
+
+	if (bVertical)
+	{
+		GsPing[0][tid] = InTempHTex[coord].xy * unshift;
+		GsPing[1][tid] = InTempDxTex[coord].xy * unshift;
+		GsPing[2][tid] = InTempDyTex[coord].xy * unshift;
+	}
+	else
+	{
+		GsPing[0][tid] = InFreqHTex[coord].xy * unshift;
+		GsPing[1][tid] = InFreqDxTex[coord].xy * unshift;
+		GsPing[2][tid] = InFreqDyTex[coord].xy * unshift;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	[unroll]
+	for (uint stage = 0; stage < LOG2_FFT; ++stage)
+	{
+		uint halfSize = 1u << stage;
+		uint blockMask = halfSize - 1u;
+		uint i0 = ((tid & ~blockMask) << 1u) | (tid & blockMask);
+		// Wait: Stockham indexing across 256 threads with 256 elements:
+		// Each thread computes ONE output element at index `tid`.
+		uint stride = FFT_SIZE >> (stage + 1u);
+		uint groupIdx = tid / halfSize;
+		uint offset = tid % halfSize;
+		// Standard Stockham:
+		// j = tid % halfSize, k = (tid / halfSize) % stride? Better: classic Cooley-Tukey / Stockham mapping for 1-thread-per-output:
+		uint outLo = tid & (halfSize - 1u);
+		uint outHi = (tid >> stage) >> 1u;
+		uint inA = (outHi * halfSize) + outLo;
+		uint inB = inA + (FFT_SIZE >> 1u);
+		float angle = SWASH_TAU * float(outLo) / float(halfSize << 1u); // +2pi for IFFT
+		float2 twiddle = float2(cos(angle), sin(angle));
+		bool bUpper = ((tid >> stage) & 1u) != 0u;
+		float2 tw = bUpper ? -twiddle : twiddle;
+
+		[unroll]
+		for (uint c = 0; c < 3; ++c)
+		{
+			float2 a = ((stage & 1u) == 0u) ? GsPing[c][inA] : GsPong[c][inA];
+			float2 b = ((stage & 1u) == 0u) ? GsPing[c][inB] : GsPong[c][inB];
+			float2 res = a + ComplexMul(tw, b);
+			if ((stage & 1u) == 0u)
+			{
+				GsPong[c][tid] = res;
+			}
+			else
+			{
+				GsPing[c][tid] = res;
+			}
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	// After 8 (even) stages, final result is in GsPing!
+	float signFlip = ((tid & 1u) == 1u) ? -1.0f : 1.0f;
+	if (!bVertical)
+	{
+		OutTempHTex[coord] = float4(GsPing[0][tid] * signFlip, 0.0f, 0.0f);
+		OutTempDxTex[coord] = float4(GsPing[1][tid] * signFlip, 0.0f, 0.0f);
+		OutTempDyTex[coord] = float4(GsPing[2][tid] * signFlip, 0.0f, 0.0f);
+	}
+	else
+	{
+		// Real part of IFFT (note: h0 already scaled by dk, DFT sum needs no 1/N^2 when matching Parseval variance).
+		float h = GsPing[0][tid].x * signFlip;
+		float dx = GsPing[1][tid].x * signFlip * ChoppyScale;
+		float dy = GsPing[2][tid].x * signFlip * ChoppyScale;
+		OutTempHTex[coord] = float4(dx, dy, h, 1.0f);
+	}
+}
+
+[numthreads(FFT_SIZE, 1, 1)]
+void CS_FFTHorizontal(uint3 GroupId : SV_GroupID, uint3 GroupThreadId : SV_GroupThreadID)
+{
+	RunStockhamRowIFFT(GroupThreadId.x, GroupId.y, false);
+}
+
+[numthreads(FFT_SIZE, 1, 1)]
+void CS_FFTVertical(uint3 GroupId : SV_GroupID, uint3 GroupThreadId : SV_GroupThreadID)
+{
+	RunStockhamRowIFFT(GroupThreadId.x, GroupId.x, true);
+}
+
+[numthreads(8, 8, 1)]
+void CS_FFTFinalize(uint3 Gid : SV_DispatchThreadID)
+{
+	if (Gid.x >= FFT_SIZE || Gid.y >= FFT_SIZE)
+	{
+		return;
+	}
+
+	int2 p = int2(Gid.xy);
+	int mask = FFT_SIZE - 1;
+	float3 dE = InTempHTex[uint2((p.x + 1) & mask, p.y)].xyz;
+	float3 dW = InTempHTex[uint2((p.x - 1) & mask, p.y)].xyz;
+	float3 dN = InTempHTex[uint2(p.x, (p.y + 1) & mask)].xyz;
+	float3 dS = InTempHTex[uint2(p.x, (p.y - 1) & mask)].xyz;
+	float3 dC = InTempHTex[p].xyz;
+
+	float cellSize = PatchSizeMeters / float(FFT_SIZE);
+	float inv2Cell = 0.5f / cellSize;
+
+	float dDxdx = (dE.x - dW.x) * inv2Cell;
+	float dDydx = (dE.y - dW.y) * inv2Cell;
+	float dHzdx = (dE.z - dW.z) * inv2Cell;
+
+	float dDxdy = (dN.x - dS.x) * inv2Cell;
+	float dDydy = (dN.y - dS.y) * inv2Cell;
+	float dHzdy = (dN.z - dS.z) * inv2Cell;
+
+	float J = (1.0f + dDxdx) * (1.0f + dDydy) - dDxdy * dDydx;
+	float whitecap = saturate((0.65f - J) * 2.5f);
+
+	float3 tangentX = float3(1.0f + dDxdx, dDydx, dHzdx);
+	float3 tangentY = float3(dDxdy, 1.0f + dDydy, dHzdy);
+	float3 normal = normalize(cross(tangentX, tangentY));
+
+	OutDisplacementTex[p] = float4(dC.x, dC.y, dC.z, J);
+	OutNormalTex[p] = float4(normal, whitecap);
+}

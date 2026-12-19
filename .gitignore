@@ -1,0 +1,28 @@
+# Unreal Engine build & cache directories
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+Build/
+
+# Plugin build & cache directories
+Plugins/*/Binaries/
+Plugins/*/Intermediate/
+Plugins/*/Saved/
+
+# IDE & compiler artifacts
+.vs/
+.vscode/
+.idea/
+*.sln
+*.suo
+*.user
+*.pdb
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+
+# OS artifacts
+.DS_Store
+Thumbs.db
