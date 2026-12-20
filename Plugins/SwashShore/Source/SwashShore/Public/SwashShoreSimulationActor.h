@@ -79,6 +79,9 @@ public:
 	TObjectPtr<UTextureRenderTarget2D> FoamRT = nullptr;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|RenderTargets")
+	TObjectPtr<UTextureRenderTarget2D> DriftRT = nullptr;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|RenderTargets")
 	TObjectPtr<UTextureRenderTarget2D> SandStateRT = nullptr;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|RenderTargets")

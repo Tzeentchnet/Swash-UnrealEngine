@@ -294,7 +294,7 @@ void CS_FFTFinalize(uint3 Gid : SV_DispatchThreadID)
 	float dHzdy = (dN.z - dS.z) * inv2Cell;
 
 	float J = (1.0f + dDxdx) * (1.0f + dDydy) - dDxdy * dDydx;
-	float whitecap = saturate((0.65f - J) * 2.5f);
+	float whitecap = saturate((0.35f - J) * 1.8f);
 
 	float3 tangentX = float3(1.0f + dDxdx, dDydx, dHzdx);
 	float3 tangentY = float3(dDxdy, 1.0f + dDydy, dHzdy);

@@ -118,6 +118,7 @@ void ASwashShoreSimulationActor::EnsureRenderTargets()
 	const int32 GridSize = FMath::Clamp(GridResolution, 64, 1024);
 	EnsureRT(this, SurfaceRT, TEXT("RT_SwashSurface"), GridSize, RTF_RGBA32f, TA_Clamp);
 	EnsureRT(this, FoamRT, TEXT("RT_SwashFoam"), GridSize, RTF_RGBA16f, TA_Clamp);
+	EnsureRT(this, DriftRT, TEXT("RT_SwashDrift"), GridSize, RTF_RGBA32f, TA_Clamp);
 	EnsureRT(this, SandStateRT, TEXT("RT_SwashSandState"), GridSize, RTF_RGBA16f, TA_Clamp);
 	EnsureRT(this, FFTDisplacementRT, TEXT("RT_SwashFFTDisp"), FSwashSimulationGPUResources::FFTSize, RTF_RGBA16f, TA_Wrap);
 	EnsureRT(this, FFTNormalRT, TEXT("RT_SwashFFTNormal"), FSwashSimulationGPUResources::FFTSize, RTF_RGBA16f, TA_Wrap);
@@ -300,6 +301,7 @@ void ASwashShoreSimulationActor::PushMaterialParameters()
 		}
 		if (SurfaceRT) { MID->SetTextureParameterValue(TEXT("SwashSurfaceTex"), SurfaceRT); }
 		if (FoamRT) { MID->SetTextureParameterValue(TEXT("SwashFoamTex"), FoamRT); }
+		if (DriftRT) { MID->SetTextureParameterValue(TEXT("SwashDriftTex"), DriftRT); }
 		if (SandStateRT) { MID->SetTextureParameterValue(TEXT("SwashSandStateTex"), SandStateRT); }
 		if (FFTDisplacementRT) { MID->SetTextureParameterValue(TEXT("SwashFFTDispTex"), FFTDisplacementRT); }
 		if (FFTNormalRT) { MID->SetTextureParameterValue(TEXT("SwashFFTNormalTex"), FFTNormalRT); }
@@ -367,7 +369,6 @@ void ASwashShoreSimulationActor::StepSimulation(float DeltaSeconds)
 	FrameInput.FoamGain = FoamGain;
 	FrameInput.FoamLife = FoamLife;
 	FrameInput.DriftResetMask = DriftResetMask;
-	FrameInput.DriftCycle = float(HalfIndex);
 	FrameInput.bReset = bPendingReset;
 	FrameInput.bReinitFFT = bPendingFFTReinit;
 	FrameInput.SubSteps = SubSteps;
@@ -400,6 +401,7 @@ void ASwashShoreSimulationActor::StepSimulation(float DeltaSeconds)
 
 	FrameInput.SurfaceRT = SurfaceRT ? SurfaceRT->GameThread_GetRenderTargetResource() : nullptr;
 	FrameInput.FoamRT = FoamRT ? FoamRT->GameThread_GetRenderTargetResource() : nullptr;
+	FrameInput.DriftRT = DriftRT ? DriftRT->GameThread_GetRenderTargetResource() : nullptr;
 	FrameInput.SandStateRT = SandStateRT ? SandStateRT->GameThread_GetRenderTargetResource() : nullptr;
 	FrameInput.FFTDisplacementRT = FFTDisplacementRT ? FFTDisplacementRT->GameThread_GetRenderTargetResource() : nullptr;
 	FrameInput.FFTNormalRT = FFTNormalRT ? FFTNormalRT->GameThread_GetRenderTargetResource() : nullptr;

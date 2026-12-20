@@ -71,21 +71,39 @@ void CS_SandUpdate(uint3 Gid : SV_DispatchThreadID)
 		}
 	}
 
-	// Neighbor sand height for angle-of-repose slumping (wet sand stands steeper than dry sand)
-	float dE = SandStateIn[clamp(i + int2(1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))].w;
-	float dW = SandStateIn[clamp(i + int2(-1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))].w;
-	float dN = SandStateIn[clamp(i + int2(0, 1), int2(0, 0), int2(GridSize - 1, GridSize - 1))].w;
-	float dS = SandStateIn[clamp(i + int2(0, -1), int2(0, 0), int2(GridSize - 1, GridSize - 1))].w;
+	int2 maxIdx = int2(GridSize - 1, GridSize - 1);
+	int2 iE = clamp(i + int2(1, 0), int2(0, 0), maxIdx);
+	int2 iW = clamp(i + int2(-1, 0), int2(0, 0), maxIdx);
+	int2 iS = clamp(i + int2(0, 1), int2(0, 0), maxIdx);
+	int2 iN = clamp(i + int2(0, -1), int2(0, 0), maxIdx);
 
-	float tE = TerrainHeightTex[clamp(i + int2(1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))];
-	float tW = TerrainHeightTex[clamp(i + int2(-1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))];
-	float tN = TerrainHeightTex[clamp(i + int2(0, 1), int2(0, 0), int2(GridSize - 1, GridSize - 1))];
-	float tS = TerrainHeightTex[clamp(i + int2(0, -1), int2(0, 0), int2(GridSize - 1, GridSize - 1))];
+	float4 waterE = WaterStateTex[iE];
+	float4 waterW = WaterStateTex[iW];
+	float4 waterS = WaterStateTex[iS];
+	float4 waterN = WaterStateTex[iN];
+	float2 vel = 0.5f * float2(waterW.y + water.y, waterN.z + water.z);
+	float speed = length(vel);
+
+	// Neighbor sand height for angle-of-repose slumping (wet sand stands steeper than dry sand)
+	float dE = SandStateIn[iE].w;
+	float dW = SandStateIn[iW].w;
+	float dS = SandStateIn[iS].w;
+	float dN = SandStateIn[iN].w;
+
+	float tE = TerrainHeightTex[iE];
+	float tW = TerrainHeightTex[iW];
+	float tS = TerrainHeightTex[iS];
+	float tN = TerrainHeightTex[iN];
 
 	float hC = terrain + delta;
 	float hAvg = 0.25f * ((tE + dE) + (tW + dW) + (tN + dN) + (tS + dS));
-	// Damp/wet sand cohesion allows ~52 deg walls vs ~32 deg dry repose
-	float maxSlope = lerp(0.62f, 1.25f, smoothstep(0.15f, 0.7f, wet)) * Dx;
+	// Repose and capillary cohesion (upstream sandsim_strength, without the Culmann wall-height term):
+	// dry sand runs at 34 deg; capillary bridges let damp sand stand to ~51 deg; sand that is soaked
+	// (pores full, under water or below the water table) loses that hold and runs down to ~17 deg.
+	float soaked = max(smoothstep(0.84f, 0.985f, wet), smoothstep(0.004f, 0.025f, water.x));
+	float repose = lerp(0.675f, 0.31f, soaked);
+	float bond = smoothstep(0.03f, 0.20f, wet) * (1.0f - soaked);
+	float maxSlope = lerp(repose, 1.25f, bond) * Dx;
 	float excessDiff = abs(hC - hAvg) - maxSlope;
 	if (excessDiff > 0.0f)
 	{
@@ -93,7 +111,6 @@ void CS_SandUpdate(uint3 Gid : SV_DispatchThreadID)
 		delta += sign(hAvg - hC) * min(excessDiff * 0.35f, excessDiff) * saturate(slumpRate * dt);
 	}
 	// Gentle wave-driven erosion/smoothing under breaking surf
-	float speed = length(water.yz);
 	if (water.x > 0.005f && speed > 0.4f)
 	{
 		delta += (hAvg - hC) * saturate(0.25f * speed * dt);
@@ -101,10 +118,10 @@ void CS_SandUpdate(uint3 Gid : SV_DispatchThreadID)
 	delta = clamp(delta, -1.8f, 1.8f);
 
 	// Wetness dynamics: rapid saturation under water, capillary spread from wet neighbors, patchy slow drainage
-	float wetE = SandStateIn[clamp(i + int2(1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))].x;
-	float wetW = SandStateIn[clamp(i + int2(-1, 0), int2(0, 0), int2(GridSize - 1, GridSize - 1))].x;
-	float wetN = SandStateIn[clamp(i + int2(0, 1), int2(0, 0), int2(GridSize - 1, GridSize - 1))].x;
-	float wetS = SandStateIn[clamp(i + int2(0, -1), int2(0, 0), int2(GridSize - 1, GridSize - 1))].x;
+	float wetE = SandStateIn[iE].x;
+	float wetW = SandStateIn[iW].x;
+	float wetS = SandStateIn[iS].x;
+	float wetN = SandStateIn[iN].x;
 	float wetMaxNeighbor = max(max(wetE, wetW), max(wetN, wetS));
 
 	float patchNoise = clamp(0.5f + 0.42f * SwashGradNoise(pWorld * 1.3f + 7.0f) + 0.30f * SwashGradNoise(pWorld * 5.2f), 0.0f, 1.0f);
@@ -124,25 +141,43 @@ void CS_SandUpdate(uint3 Gid : SV_DispatchThreadID)
 		}
 		// Drainage toward groundwater equilibrium
 		float targetWet = smoothstep(0.32f, -0.04f, localHeight - waterTable + 0.05f * (patchNoise - 0.5f)) * 0.72f;
+		// Above the table capillary water hangs in the pores under suction (damp); a cut below it fills
+		// with water under pressure that seeps out of the face (soaked).
+		targetWet = max(targetWet, smoothstep(0.0f, -0.05f, localHeight - waterTable));
 		float dryRate = lerp(0.035f, 0.08f, patchNoise);
 		wet = lerp(wet, max(targetWet, 0.0f), saturate(dryRate * dt));
 	}
 	wet = saturate(wet);
 
-	// Swash mark: stranded foam lace & fine shell/debris line deposited when foamy water retreats
-	if (water.x > SWASH_DRY && water.x < 0.035f && foam.x > 0.06f)
+	// Swash mark & tide lines: continuous shallow-band turnaround deposition + smoothing,
+	// while deeper bores and fast backwash scour lower marks clean.
+	float mE = SandStateIn[iE].y;
+	float mW = SandStateIn[iW].y;
+	float mS = SandStateIn[iS].y;
+	float mN = SandStateIn[iN].y;
+	float mNeighborAvg = 0.25f * (mE + mW + mS + mN);
+
+	if (water.x > SWASH_DRY)
 	{
-		swashMark = max(swashMark, saturate(foam.x * 1.35f));
-	}
-	else if (water.x > 0.05f)
-	{
-		// Deep turbulent water washes away old swash marks
-		swashMark *= exp(-1.8f * dt);
+		float washAway = smoothstep(0.038f, 0.085f, water.x)
+		               + smoothstep(0.42f, 0.95f, speed) * smoothstep(0.012f, 0.035f, water.x);
+		swashMark *= exp(-washAway * 3.8f * dt);
+
+		float shallowBand = smoothstep(SWASH_DRY, 0.003f, water.x) * smoothstep(0.050f, 0.012f, water.x);
+		float slowTurnaround = smoothstep(0.45f, 0.05f, speed);
+		float foamSource = saturate(foam.x * 1.45f + foam.y * 0.45f + 0.28f * slowTurnaround * smoothstep(0.022f, 0.003f, water.x));
+		float deposit = saturate(shallowBand * slowTurnaround * foamSource);
+		if (deposit > swashMark)
+		{
+			swashMark = lerp(swashMark, deposit, saturate(6.5f * dt));
+		}
+		// Smooth diagonal grid stair-stepping along active shallow swash margins
+		swashMark = lerp(swashMark, max(swashMark, mNeighborAvg * 0.96f), saturate(3.0f * dt * shallowBand));
 	}
 	else
 	{
-		// Dry stranded swash mark persists for many wave cycles
-		swashMark *= exp(-0.025f * dt);
+		float popRate = 0.016f + 0.09f * max(swashMark - 0.32f, 0.0f);
+		swashMark *= exp(-popRate * dt);
 	}
 
 	// Seepage (m/s): water infiltrates into unsaturated sand, and slowly exfiltrates below water table

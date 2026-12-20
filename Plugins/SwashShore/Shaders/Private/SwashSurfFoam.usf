@@ -16,9 +16,9 @@ float Gravity;
 float FoamGain;
 float FoamLife;
 uint DriftResetMask;
-float DriftCycle;
 uint ResetFlag;
 float2 SimOriginMeters;
+uint RaftBlock; // cells per raft-velocity block (~37 cm)
 
 uint ImpulseCount;
 float4 ImpulsePosRadLift[SWASH_MAX_IMPULSES];
@@ -30,10 +30,14 @@ Texture2D<float4> DriftInTex;
 Texture2D<float> TerrainHeightTex;
 Texture2D<float> SolidHeightTex;
 Texture2D<float4> SandStateTex;
+Texture2D<float4> RaftInTex;  // previous frame's raft velocity, premultiplied (vel * wet, wet)
+Texture2D<float4> FlowInTex;  // this frame's flow (CS_Raft input)
 SamplerState LinearClampSampler;
 
 RWTexture2D<float4> FoamOutTex;
 RWTexture2D<float4> DriftOutTex;
+RWTexture2D<float4> FlowOutTex; // xy = velocity (m/s), z = max(breaking, 0.8 slam), w = surface rise rate (m/s)
+RWTexture2D<float4> RaftOutTex;
 RWTexture2D<float4> SurfaceOutTex; // R = WorldWaterZ (cm), G = WaterDepth (m), B = NormalX, A = NormalY
 RWTexture2D<float4> FoamRenderOutTex; // R = SurfaceFoam, G = SubsurfaceBubbles, B = SuspendedSand, A = WetlineZ (cm)
 
@@ -67,6 +71,63 @@ float4 SampleSharp(Texture2D<float4> tex, float2 uv, float2 size)
 	r += tex.SampleLevel(LinearClampSampler, float2(b.x, c.y), 0.0f) * w12.x * w3.y;
 	r += tex.SampleLevel(LinearClampSampler, float2(c.x, c.y), 0.0f) * w3.x * w3.y;
 	return r;
+}
+
+// Cubic B-spline in four bilinear taps, smooth to the second derivative (upstream front_smooth).
+float4 SampleSmooth(Texture2D<float4> tex, float2 uv)
+{
+	float2 size;
+	tex.GetDimensions(size.x, size.y);
+	float2 p = uv * size - 0.5f;
+	float2 i = floor(p);
+	float2 f = p - i;
+	float2 f2 = f * f;
+	float2 f3 = f2 * f;
+	float2 w0 = (1.0f - f) * (1.0f - f) * (1.0f - f) / 6.0f;
+	float2 w1 = (4.0f - 6.0f * f2 + 3.0f * f3) / 6.0f;
+	float2 w3 = f3 / 6.0f;
+	float2 w2 = 1.0f - w0 - w1 - w3;
+	float2 g0 = w0 + w1;
+	float2 g1 = w2 + w3;
+	float2 a = (i - 0.5f + w1 / g0) / size;
+	float2 c = (i + 1.5f + w3 / g1) / size;
+	return (tex.SampleLevel(LinearClampSampler, float2(a.x, a.y), 0.0f) * g0.x + tex.SampleLevel(LinearClampSampler, float2(c.x, a.y), 0.0f) * g1.x) * g0.y
+	     + (tex.SampleLevel(LinearClampSampler, float2(a.x, c.y), 0.0f) * g0.x + tex.SampleLevel(LinearClampSampler, float2(c.x, c.y), 0.0f) * g1.x) * g1.y;
+}
+
+// ---------------------------------------------------------------------------
+// Foam drift as a raft (upstream foam.wgsl: foam_RAFT_FOLLOW, foam_strain, foam_drift_relax).
+// Foam is a raft, not ink: its pattern does not follow every eddy. The drift moves with the water
+// smoothed over a few decimetres, and where a phase is still stretched beyond ~2:1 it slips.
+// ---------------------------------------------------------------------------
+#define SWASH_RAFT_FOLLOW 0.8f
+
+// Longest over shortest principal axis of a 2x2 Jacobian given by its columns (d/dx, d/dy).
+float SwashStrainRatio(float2 c0, float2 c1)
+{
+	float det = c0.x * c1.y - c1.x * c0.y;
+	float sum = dot(c0, c0) + dot(c1, c1);
+	float root = sqrt(max(sum * sum - 4.0f * det * det, 0.0f));
+	float big = sqrt(max(0.5f * (sum + root), 1e-4f));
+	return big / max(sqrt(max(0.5f * (sum - root), 0.0f)), 0.05f * big);
+}
+
+// c: drift at the cell; e/w/s/n: drift `reach` metres away along +x, -x, +y, -y.
+float4 SwashDriftRelax(float4 c, float4 e, float4 w, float4 s, float4 n, float reach)
+{
+	float4 gx = (e - w) / (2.0f * reach);
+	float4 gy = (s - n) / (2.0f * reach);
+	float a = SwashStrainRatio(float2(1.0f, 0.0f) - gx.xy, float2(0.0f, 1.0f) - gy.xy);
+	float b = SwashStrainRatio(float2(1.0f, 0.0f) - gx.zw, float2(0.0f, 1.0f) - gy.zw);
+	float2 k = 0.8f * smoothstep(float2(1.6f, 1.6f), float2(3.0f, 3.0f), float2(a, b));
+	return c + float4(k.xx, k.yy) * (0.25f * (e + w + s + n) - c);
+}
+
+// Drift at a nearby point; a neighbour without water holds a stale drift and stands in with the centre.
+float4 SwashDriftNear(float2 p, float4 c)
+{
+	float wet = smoothstep(SWASH_DRY, 0.004f, WaterStateTex.SampleLevel(LinearClampSampler, p, 0.0f).x);
+	return lerp(c, DriftInTex.SampleLevel(LinearClampSampler, p, 0.0f), wet);
 }
 
 [numthreads(8, 8, 1)]
@@ -197,18 +258,37 @@ void CS_SurfFoam(uint3 Gid : SV_DispatchThreadID)
 		f = float4(0.0f, 0.0f, 0.0f, ground);
 	}
 
-	// Dual-phase drifting texture coordinates for cellular foam lace advection
-	float2 driftBack = uv - vel * dt / (Dx * size.x);
-	float4 dPrev = DriftInTex.SampleLevel(LinearClampSampler, driftBack, 0.0f);
-	float4 dNext = dPrev + float4(vel, vel) * dt;
-	bool bDry = (h < SWASH_DRY) && !bSolid && (ResetFlag == 0u);
-	if ((DriftResetMask & 1u) != 0u && !bDry)
+	// Dual-phase drifting material coordinates (metres) for the foam lace.
+	// The pattern moves as a raft: with the water smoothed over ~37 cm (CS_Raft, last frame's flow).
+	// Dry sand keeps its pattern, so stranded foam stays as it lies; stones and dry spots amid the
+	// water go along with it, or their stale drift would draw the lace at their rim out into threads.
+	float2 raftSize;
+	RaftInTex.GetDimensions(raftSize.x, raftSize.y);
+	float4 rf = SampleSmooth(RaftInTex, (float2(i) + 0.5f) / (float(RaftBlock) * raftSize));
+	float along = max(max(smoothstep(SWASH_DRY, 0.004f, h), bSolid ? 1.0f : 0.0f), smoothstep(0.5f, 0.9f, rf.z)) * smoothstep(0.02f, 0.1f, rf.z);
+	float2 raftVel = lerp(surfaceVel, rf.xy / max(rf.z, 1e-3f), SWASH_RAFT_FOLLOW * along);
+	float2 upstream = uv - raftVel * dt / (Dx * size);
+
+	// Where the pattern is still drawn out, it slips. The reach grows with the step so the slip per
+	// second does not depend on the frame rate.
+	float reach = 0.094f * sqrt(dt * 60.0f);
+	float2 o = reach / (Dx * size);
+	float4 dC = DriftInTex.SampleLevel(LinearClampSampler, upstream, 0.0f);
+	float4 dE = SwashDriftNear(upstream + float2(o.x, 0.0f), dC);
+	float4 dW = SwashDriftNear(upstream - float2(o.x, 0.0f), dC);
+	float4 dS = SwashDriftNear(upstream + float2(0.0f, o.y), dC);
+	float4 dN = SwashDriftNear(upstream - float2(0.0f, o.y), dC);
+	float4 dNext = SwashDriftRelax(dC, dE, dW, dS, dN, reach) + float4(raftVel, raftVel) * dt;
+
+	// A phase restarts from zero everywhere, wet or dry: foam that floats still or lies on the sand then
+	// carries the same pattern in both phases, and no border forms between cells wet or dry at the reset.
+	if ((DriftResetMask & 1u) != 0u)
 	{
-		dNext.xy = float2(DriftCycle, 0.0f);
+		dNext.xy = float2(0.0f, 0.0f);
 	}
-	if ((DriftResetMask & 2u) != 0u && !bDry)
+	if ((DriftResetMask & 2u) != 0u)
 	{
-		dNext.zw = float2(DriftCycle, 0.0f);
+		dNext.zw = float2(0.0f, 0.0f);
 	}
 	if (ResetFlag != 0u)
 	{
@@ -217,6 +297,61 @@ void CS_SurfFoam(uint3 Gid : SV_DispatchThreadID)
 
 	FoamOutTex[i] = f;
 	DriftOutTex[i] = dNext;
+	FlowOutTex[i] = float4(vel, max(breaking, 0.8f * slam), rise);
+}
+
+// ---------------------------------------------------------------------------
+// Raft velocity per block of RaftBlock x RaftBlock cells: the mean surface velocity weighted by how
+// wet each cell is, blurred over the 3x3 blocks around. Premultiplied (vel * wet, wet) so blurring and
+// sampling stay unbiased next to dry sand. Runs after CS_SurfFoam; CS_SurfFoam reads it next frame.
+// ---------------------------------------------------------------------------
+groupshared float3 RaftSums[100]; // this group's 8x8 blocks plus a ring of one
+
+[numthreads(8, 8, 1)]
+void CS_Raft(uint3 GroupId : SV_GroupID, uint3 LocalId : SV_GroupThreadID, uint LocalIndex : SV_GroupIndex)
+{
+	int2 cells = int2(GridSize, GridSize);
+	uint2 blockDims;
+	RaftOutTex.GetDimensions(blockDims.x, blockDims.y);
+	int2 blocks = int2(blockDims);
+	int side = int(RaftBlock);
+	int2 corner = int2(GroupId.xy * 8u) - 1;
+
+	for (uint k = LocalIndex; k < 100u; k += 64u)
+	{
+		int2 blk = corner + int2(int(k % 10u), int(k / 10u));
+		float3 sum = float3(0.0f, 0.0f, 0.0f);
+		if (all(blk >= int2(0, 0)) && all(blk < blocks))
+		{
+			for (int y = 0; y < side; ++y)
+			{
+				for (int x = 0; x < side; ++x)
+				{
+					int2 c = blk * side + int2(x, y);
+					if (any(c >= cells))
+					{
+						continue;
+					}
+					float4 fl = FlowInTex[c];
+					float wet = smoothstep(SWASH_DRY, 0.004f, WaterStateTex[c].x);
+					sum += float3(fl.xy * (1.0f + 0.15f * fl.z), 1.0f) * wet;
+				}
+			}
+		}
+		RaftSums[k] = sum / float(side * side);
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	int2 b = int2(GroupId.xy * 8u + LocalId.xy);
+	if (any(b >= blocks))
+	{
+		return;
+	}
+	uint m = (LocalId.y + 1u) * 10u + LocalId.x + 1u;
+	float3 r = 0.25f * RaftSums[m]
+	         + 0.125f * (RaftSums[m - 1u] + RaftSums[m + 1u] + RaftSums[m - 10u] + RaftSums[m + 10u])
+	         + 0.0625f * (RaftSums[m - 11u] + RaftSums[m - 9u] + RaftSums[m + 9u] + RaftSums[m + 11u]);
+	RaftOutTex[b] = float4(r, 0.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -264,11 +399,13 @@ void CS_ComposeSurface(uint3 Gid : SV_DispatchThreadID)
 	float dzdx = (zE - zW) / (2.0f * Dx);
 	float dzdy = (zS - zN) / (2.0f * Dx);
 	float3 normal = normalize(float3(-dzdx, -dzdy, 1.0f));
+	float tipNormWeight = smoothstep(0.002f, 0.018f, hC);
+	normal = normalize(lerp(float3(0.0f, 0.0f, 1.0f), normal, tipNormWeight));
 
 	// Push dry cells cleanly below lowest neighbor bed so concave Landscape trenches never poke dry water triangles up
 	float shoreBlend = smoothstep(0.001f, 0.012f, hC);
 	float minBed = min(C.w, min(min(E.w, W.w), min(S.w, N.w)));
-	float dryDropZ = (minBed - 0.16f) * 100.0f;
+	float dryDropZ = (minBed - 0.05f) * 100.0f;
 	float outWaterZ_cm = lerp(dryDropZ, smoothZ * 100.0f, shoreBlend);
 
 	SurfaceOutTex[i] = float4(outWaterZ_cm, hC, normal.x, normal.y);

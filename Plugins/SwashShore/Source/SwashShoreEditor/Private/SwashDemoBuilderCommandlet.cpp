@@ -28,11 +28,13 @@
 #include "LandscapeDataAccess.h"
 #include "LandscapeInfo.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionCameraPositionWS.h"
 #include "Materials/MaterialExpressionCollectionParameter.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
+#include "Materials/MaterialExpressionVertexNormalWS.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "MeshDescription.h"
@@ -271,6 +273,7 @@ namespace SwashDemoHelpers
 		UMaterialParameterCollection* MPC,
 		UTextureRenderTarget2D* SurfaceRT,
 		UTextureRenderTarget2D* FoamRT,
+		UTextureRenderTarget2D* DriftRT,
 		UTextureRenderTarget2D* FFTDispRT,
 		UTextureRenderTarget2D* FFTNormRT)
 	{
@@ -290,12 +293,30 @@ namespace SwashDemoHelpers
 		UMaterialExpression* Zero = nullptr;
 		BuildUVNodes(Mat, MPC, SimUV, FFTUV, WorldPos, MPCOrigin, MPCSea, MPCFoam, Zero);
 
+		FString FFTUV2Code = TEXT("float patchCm = max(DriftFoam.z, 500.0f) * 0.41f; float2 r = float2(WorldPos.x * 0.8f - WorldPos.y * 0.6f, WorldPos.x * 0.6f + WorldPos.y * 0.8f); return frac(r / patchCm);");
+		auto* FFTUV2Node = AddCustomNode(
+			Mat,
+			TEXT("ComputeFFTUV2"),
+			CMOT_Float2,
+			FFTUV2Code,
+			{ { TEXT("WorldPos"), WorldPos }, { TEXT("DriftFoam"), MPCFoam } },
+			{},
+			-900, 260);
+
+		auto* CamPos = NewObject<UMaterialExpressionCameraPositionWS>(Mat);
+		CamPos->MaterialExpressionEditorX = -900;
+		CamPos->MaterialExpressionEditorY = 400;
+		Mat->GetExpressionCollection().AddExpression(CamPos);
+
 		auto* SurfSample = AddRTParamSample(Mat, TEXT("SwashSurfaceTex"), SurfaceRT, SimUV, Zero, -600, -320);
-		auto* FoamSample = AddRTParamSample(Mat, TEXT("SwashFoamTex"), FoamRT, SimUV, Zero, -600, -80);
-		auto* FFTDispSample = AddRTParamSample(Mat, TEXT("SwashFFTDispTex"), FFTDispRT, FFTUV, Zero, -600, 160);
+		auto* FoamSample = AddRTParamSample(Mat, TEXT("SwashFoamTex"), FoamRT, SimUV, Zero, -600, -140);
+		auto* DriftSample = AddRTParamSample(Mat, TEXT("SwashDriftTex"), DriftRT, SimUV, Zero, -600, 40);
+		auto* FFTDispSample = AddRTParamSample(Mat, TEXT("SwashFFTDispTex"), FFTDispRT, FFTUV, Zero, -600, 220);
 		FFTDispSample->SamplerSource = SSM_Wrap_WorldGroupSettings;
-		auto* FFTNormSample = AddRTParamSample(Mat, TEXT("SwashFFTNormalTex"), FFTNormRT, FFTUV, Zero, -600, 380);
+		auto* FFTNormSample = AddRTParamSample(Mat, TEXT("SwashFFTNormalTex"), FFTNormRT, FFTUV, Zero, -600, 400);
 		FFTNormSample->SamplerSource = SSM_Wrap_WorldGroupSettings;
+		auto* FFTNormSample2 = AddRTParamSample(Mat, TEXT("SwashFFTNormalTex"), FFTNormRT, FFTUV2Node, Zero, -600, 580);
+		FFTNormSample2->SamplerSource = SSM_Wrap_WorldGroupSettings;
 
 		// WPO Custom Node: blends inside-domain shallow-water surface + FFT ripples with outside-domain cnoidal swell + FFT
 		FString WPOCode = TEXT(R"(
@@ -304,7 +325,7 @@ namespace SwashDemoHelpers
 			float2 relCm = WorldPos.xy - originCm;
 			float edgeDistCm = 0.5f * extentCm - max(abs(relCm.x), abs(relCm.y));
 			float rimCm = max(DriftFoam.y, 200.0f);
-			float domainMask = smoothstep(0.0f, rimCm * 0.75f, edgeDistCm);
+			float domainMask = smoothstep(0.0f, rimCm * 0.85f, edgeDistCm);
 
 			float seaZ = SeaTime.x;
 			float simTime = SeaTime.y;
@@ -328,7 +349,7 @@ namespace SwashDemoHelpers
 			float insideDepthM = Surf.g;
 			float insideFFTWeight = smoothstep(0.12f, 1.4f, insideDepthM) * (1.0f - 0.65f * saturate(Foam.r));
 
-			// Surf.r is already pushed 15cm below dry bed when depth <= 0.0004m
+			// Surf.r is pushed cleanly below dry bed when depth <= 0.0004m
 			float insideZ = Surf.r + fftDispCm.z * insideFFTWeight;
 			float outsideZ = seaZ + offshoreSwellCm + fftDispCm.z;
 			float targetZ = lerp(outsideZ, insideZ, domainMask);
@@ -354,101 +375,124 @@ namespace SwashDemoHelpers
 			{},
 			-220, -280);
 
-		// Pixel Shading Custom Node (BaseColor, Roughness, Normal, Scattering, Absorption)
+		// Pixel Shading Custom Node (BaseColor, Roughness, Normal, Scattering, Absorption, Caustics, Opacity)
 		FString ShadeCode = TEXT(R"(
 			float2 originCm = OriginExtent.xy;
 			float extentCm = max(OriginExtent.z, 100.0f);
 			float2 relCm = WorldPos.xy - originCm;
 			float2 worldM = WorldPos.xy * 0.01f;
 			float edgeDistCm = 0.5f * extentCm - max(abs(relCm.x), abs(relCm.y));
-			float noiseEdgeCm = 450.0f * sin(worldM.x * 0.24f + cos(worldM.y * 0.19f)) * cos(worldM.y * 0.21f);
-			float domainMask = smoothstep(0.0f, 1300.0f, edgeDistCm + noiseEdgeCm);
+			float rimCm = max(DriftFoam.y, 200.0f);
+			float domainMask = smoothstep(0.0f, rimCm * 0.85f, edgeDistCm);
 
 			float depthM = lerp(3.5f, Surf.g, domainMask);
-			float foamRaw = lerp(FFTNorm.w * 0.32f, Foam.r, domainMask);
+			float foamRaw = lerp(FFTNorm.w * 0.14f, Foam.r, domainMask);
 			float bubbles = lerp(0.0f, Foam.g, domainMask);
 			float suspSand = lerp(0.0f, Foam.b, domainMask);
 
-			// True 2-scale 2D Voronoi cellular seafoam lace (no orthogonal sin*cos waffle grid)
-			float2 warp = float2(
-				sin(worldM.x * 0.85f + cos(worldM.y * 0.72f)),
-				cos(worldM.y * 0.81f - sin(worldM.x * 0.68f))
-			) * 0.45f;
+			// Dual-phase flow-advected wispy foam lace (multi-octave warped fBM + fine bubble reticulation)
+			float driftMix = saturate(DriftFoam.x);
+			float4 driftM = Drift * domainMask;
+			float2 foamPhases[2] = { worldM - driftM.xy, worldM - driftM.zw };
+			float phaseResults[2] = { 0.0f, 0.0f };
+			float fbmPhases[2] = { 0.0f, 0.0f };
+			float webPhases[2] = { 0.0f, 0.0f };
 
-			float2 vUv1 = worldM * 5.8f + warp;
-			float2 vCell1 = floor(vUv1);
-			float2 vFrac1 = frac(vUv1);
-			float d1a = 8.0f, d2a = 8.0f;
-			[unroll] for (int vy1 = -1; vy1 <= 1; ++vy1)
+			[unroll] for (int ph = 0; ph < 2; ++ph)
 			{
-				[unroll] for (int vx1 = -1; vx1 <= 1; ++vx1)
-				{
-					float2 g = float2((float)vx1, (float)vy1);
-					float2 cc = vCell1 + g;
-					float2 h2 = frac(sin(float2(dot(cc, float2(127.1f, 311.7f)), dot(cc, float2(269.5f, 183.3f)))) * 43758.5453f);
-					float2 r = g + (0.15f + 0.70f * h2) - vFrac1;
-					float d = dot(r, r);
-					if (d < d1a) { d2a = d1a; d1a = d; }
-					else if (d < d2a) { d2a = d; }
-				}
-			}
-			float vorEdge1 = 1.0f - smoothstep(0.03f, 0.40f, sqrt(d2a) - sqrt(d1a));
+				float2 p = foamPhases[ph];
+				float2 w1 = float2(
+					sin(p.x * 1.15f + cos(p.y * 0.95f)),
+					cos(p.y * 1.07f - sin(p.x * 0.89f))
+				) * 0.35f;
+				float2 pw = p + w1;
 
-			float2 vUv2 = float2(worldM.x * 0.707f - worldM.y * 0.707f, worldM.x * 0.707f + worldM.y * 0.707f) * 14.5f - warp * 1.4f;
-			float2 vCell2 = floor(vUv2);
-			float2 vFrac2 = frac(vUv2);
-			float d1b = 8.0f, d2b = 8.0f;
-			[unroll] for (int vy2 = -1; vy2 <= 1; ++vy2)
-			{
-				[unroll] for (int vx2 = -1; vx2 <= 1; ++vx2)
+				float fbm = 0.0f;
+				float amp = 0.52f;
+				float2 fp = pw * 1.35f;
+				[unroll] for (int oct = 0; oct < 4; ++oct)
 				{
-					float2 g = float2((float)vx2, (float)vy2);
-					float2 cc = vCell2 + g;
-					float2 h2 = frac(sin(float2(dot(cc, float2(113.5f, 271.9f)), dot(cc, float2(307.1f, 149.7f)))) * 43758.5453f);
-					float2 r = g + (0.15f + 0.70f * h2) - vFrac2;
-					float d = dot(r, r);
-					if (d < d1b) { d2b = d1b; d1b = d; }
-					else if (d < d2b) { d2b = d; }
+					float2 ci = floor(fp);
+					float2 cf = frac(fp);
+					float2 cu = cf * cf * (3.0f - 2.0f * cf);
+					float h00 = frac(sin(dot(ci + float2(0.0f, 0.0f), float2(127.1f, 311.7f))) * 43758.5453f);
+					float h10 = frac(sin(dot(ci + float2(1.0f, 0.0f), float2(127.1f, 311.7f))) * 43758.5453f);
+					float h01 = frac(sin(dot(ci + float2(0.0f, 1.0f), float2(127.1f, 311.7f))) * 43758.5453f);
+					float h11 = frac(sin(dot(ci + float2(1.0f, 1.0f), float2(127.1f, 311.7f))) * 43758.5453f);
+					float nv = lerp(lerp(h00, h10, cu.x), lerp(h01, h11, cu.x), cu.y);
+					fbm += amp * nv;
+					fp = float2(fp.x * 1.68f - fp.y * 1.24f, fp.x * 1.24f + fp.y * 1.68f) + float2(13.7f, 29.3f);
+					amp *= 0.50f;
 				}
-			}
-			float vorEdge2 = 1.0f - smoothstep(0.04f, 0.44f, sqrt(d2b) - sqrt(d1b));
-			float wisp = 0.58f + 0.42f * sin(worldM.x * 1.1f + cos(worldM.y * 0.9f)) * cos(worldM.y * 1.2f - sin(worldM.x * 0.8f));
-			float lacePattern = saturate(0.60f * vorEdge1 + 0.40f * vorEdge2);
 
-			// Thick frothy whitewater on active breaking crests -> wispy Voronoi lace in trailing swash
-			float thickFoam = smoothstep(0.92f, 1.72f, foamRaw * (0.76f + 0.36f * wisp));
-			float laceFoam = smoothstep(0.06f, 0.75f, foamRaw) * smoothstep(0.26f, 0.84f, lacePattern * wisp + foamRaw * 0.22f);
-			float whitecap = saturate((FFTNorm.w - 0.16f) * 1.35f * smoothstep(0.45f, 2.0f, depthM));
-			float foamCov = saturate(max(thickFoam, laceFoam) + whitecap * 0.60f);
+				float2 bUv = pw * 9.5f + float2(fbm * 1.8f, -fbm * 1.6f);
+				float2 bCell = floor(bUv);
+				float2 bFrac = frac(bUv);
+				float bd1 = 8.0f, bd2 = 8.0f;
+				[unroll] for (int by = -1; by <= 1; ++by)
+				{
+					[unroll] for (int bx = -1; bx <= 1; ++bx)
+					{
+						float2 bg = float2((float)bx, (float)by);
+						float2 bc = bCell + bg;
+						float2 bh = frac(sin(float2(dot(bc, float2(127.1f, 311.7f)), dot(bc, float2(269.5f, 183.3f)))) * 43758.5453f);
+						float2 br = bg + (0.15f + 0.70f * bh) - bFrac;
+						float bd = dot(br, br);
+						if (bd < bd1) { bd2 = bd1; bd1 = bd; }
+						else if (bd < bd2) { bd2 = bd; }
+					}
+				}
+				float bubbleWeb = 1.0f - smoothstep(0.02f, 0.36f, sqrt(bd2) - sqrt(bd1));
+				fbmPhases[ph] = fbm;
+				webPhases[ph] = bubbleWeb;
+				phaseResults[ph] = saturate(fbm * 0.72f + bubbleWeb * 0.38f);
+			}
+
+			float lacePattern = lerp(phaseResults[1], phaseResults[0], driftMix);
+			float fbmBlend = lerp(fbmPhases[1], fbmPhases[0], driftMix);
+			float webBlend = lerp(webPhases[1], webPhases[0], driftMix);
+
+			// Dense creamy froth on active breaking crests -> feathery wispy streaked lace in trailing swash
+			float thickFoam = smoothstep(0.85f, 1.55f, foamRaw * (0.78f + 0.38f * fbmBlend));
+			float laceFoam = smoothstep(0.05f, 0.68f, foamRaw) * smoothstep(0.32f, 0.86f, lacePattern + foamRaw * 0.24f);
+			float whitecap = saturate((FFTNorm.w - 0.30f) * 0.80f * smoothstep(0.80f, 2.50f, depthM));
+			float foamCov = saturate(max(thickFoam, laceFoam * 0.88f) + whitecap * 0.45f);
 			foamCov *= lerp(1.0f, smoothstep(0.001f, 0.008f, depthM), domainMask);
 
-			// World-space surface normal: shallow-water slope + distance-attenuated FFT wind ripples + foam micro-bump
-			float distAtten = 1.0f / (1.0f + length(WorldPos.xy) * 0.000018f);
+			// World-space surface normal: shallow-water slope + multi-scale distance-attenuated FFT ripples + foam bump
+			float camDistM = length(WorldPos - CamPos) * 0.01f;
+			float distAtten = exp(-camDistM * 0.004f);
 			float3 swNormal = normalize(float3(Surf.b, Surf.a, 1.0f));
-			float3 fftNormal = normalize(FFTNorm.xyz);
-			float fftWeight = lerp(1.0f, smoothstep(0.05f, 0.85f, depthM), domainMask) * distAtten;
-			float3 waterNormal = normalize(lerp(swNormal, normalize(swNormal + float3(fftNormal.xy, 0.0f) * 1.25f), fftWeight));
-			float3 foamPerturb = normalize(float3((vorEdge2 - 0.5f) * 0.28f, (vorEdge1 - 0.5f) * 0.28f, 1.0f));
-			OutNormal = normalize(lerp(waterNormal, foamPerturb, foamCov * 0.45f));
+			float3 fftN1 = normalize(FFTNorm.xyz);
+			float3 fftN2 = normalize(FFTNorm2.xyz);
+			float2 fftTilt = fftN1.xy * 0.65f + float2(fftN2.x * 0.8f + fftN2.y * 0.6f, -fftN2.x * 0.6f + fftN2.y * 0.8f) * 0.35f;
+			float shallowRippleMask = lerp(0.18f, 1.0f, smoothstep(0.01f, 0.65f, depthM));
+			float fftWeight = lerp(1.0f, shallowRippleMask, domainMask) * distAtten;
+			float3 waterNormal = normalize(swNormal + float3(fftTilt, 0.0f) * 0.90f * fftWeight);
+			float3 foamPerturb = normalize(float3((webBlend - 0.5f) * 0.22f, (fbmBlend - 0.5f) * 0.22f, 1.0f));
+			OutNormal = normalize(lerp(waterNormal, foamPerturb, foamCov * 0.40f));
 
-			// Clean SLW uses BaseColor = 0 (pure refractive/reflective water); only foam adds diffuse whitewater
-			float3 foamColor = lerp(float3(0.84f, 0.89f, 0.92f), float3(0.98f, 0.99f, 1.00f), thickFoam);
+			// SLW Opacity mixes between volumetric water BSDF (0.0) and opaque foam BRDF
+			float3 foamColor = lerp(float3(0.88f, 0.91f, 0.93f), float3(0.97f, 0.98f, 0.99f), thickFoam);
 			float3 baseCol = lerp(float3(0.0f, 0.0f, 0.0f), foamColor, foamCov);
+			OutOpacity = saturate(foamCov * 0.96f);
 
-			OutRoughness = lerp(0.025f, 0.55f, foamCov);
+			float waterRough = lerp(0.022f, 0.16f, saturate(camDistM / 300.0f));
+			OutRoughness = lerp(waterRough, 0.48f, foamCov);
 
-			// SingleLayerWater absorption & scattering (1/cm): crystal-clear shallow swash -> emerald shallows -> deep coastal blue
-			float bubbleScatter = saturate(bubbles) * 0.018f + foamCov * 0.008f;
+			// SingleLayerWater absorption & scattering (1/cm): crystal-clear shallow swash -> coastal emerald-teal -> deep blue
+			float bubbleScatter = saturate(bubbles) * 0.012f + foamCov * 0.005f;
 			float sandScatter = saturate(suspSand) * 0.010f;
-			OutScattering = float3(0.0006f, 0.0030f, 0.0038f)
-			              + bubbleScatter * float3(0.85f, 0.95f, 1.0f)
-			              + sandScatter * float3(0.85f, 0.68f, 0.40f);
+			OutScattering = float3(0.00025f, 0.0011f, 0.0013f)
+			              + bubbleScatter * float3(0.75f, 0.88f, 0.92f)
+			              + sandScatter * float3(0.65f, 0.52f, 0.32f);
 
-			OutAbsorption = float3(0.0135f, 0.0036f, 0.0024f) + saturate(suspSand) * float3(0.006f, 0.008f, 0.011f);
+			OutAbsorption = float3(0.0042f, 0.0014f, 0.0011f) + saturate(suspSand) * float3(0.0035f, 0.0045f, 0.0060f);
 
-			// Subtle animated shallow-water caustics behind water
-			float caust = pow(saturate(vorEdge1 * 0.85f), 2.0f) * smoothstep(2.4f, 0.12f, depthM) * (1.0f - foamCov);
-			OutCaustics = float3(1.0f, 1.0f, 1.0f) + caust * float3(0.45f, 0.58f, 0.65f);
+			// Subtle shallow-water caustics + soft foam shadowing on seabed behind water
+			float caust = pow(saturate(webBlend * 0.85f), 2.2f) * smoothstep(2.2f, 0.10f, depthM) * (1.0f - foamCov);
+			float foamShadow = lerp(1.0f, 0.58f, saturate(foamCov * 0.85f + bubbles * 0.30f));
+			OutCaustics = (float3(1.0f, 1.0f, 1.0f) + caust * float3(0.32f, 0.42f, 0.46f)) * foamShadow;
 
 			return baseCol;
 		)");
@@ -460,18 +504,22 @@ namespace SwashDemoHelpers
 			ShadeCode,
 			{
 				{ TEXT("WorldPos"), WorldPos },
+				{ TEXT("CamPos"), CamPos },
 				{ TEXT("OriginExtent"), MPCOrigin },
 				{ TEXT("DriftFoam"), MPCFoam },
 				{ TEXT("Surf"), SurfSample },
 				{ TEXT("Foam"), FoamSample },
-				{ TEXT("FFTNorm"), FFTNormSample }
+				{ TEXT("Drift"), DriftSample },
+				{ TEXT("FFTNorm"), FFTNormSample },
+				{ TEXT("FFTNorm2"), FFTNormSample2 }
 			},
 			{
 				{ TEXT("OutRoughness"), CMOT_Float1 },
 				{ TEXT("OutNormal"), CMOT_Float3 },
 				{ TEXT("OutScattering"), CMOT_Float3 },
 				{ TEXT("OutAbsorption"), CMOT_Float3 },
-				{ TEXT("OutCaustics"), CMOT_Float3 }
+				{ TEXT("OutCaustics"), CMOT_Float3 },
+				{ TEXT("OutOpacity"), CMOT_Float1 }
 			},
 			-180, 120);
 
@@ -482,13 +530,13 @@ namespace SwashDemoHelpers
 		Mat->GetExpressionCollection().AddExpression(MetallicZero);
 
 		auto* SpecConst = NewObject<UMaterialExpressionConstant>(Mat);
-		SpecConst->R = 0.55f;
+		SpecConst->R = 0.25f;
 		SpecConst->MaterialExpressionEditorX = 120;
 		SpecConst->MaterialExpressionEditorY = 120;
 		Mat->GetExpressionCollection().AddExpression(SpecConst);
 
 		auto* PhaseGConst = NewObject<UMaterialExpressionConstant>(Mat);
-		PhaseGConst->R = 0.72f;
+		PhaseGConst->R = 0.65f;
 		PhaseGConst->MaterialExpressionEditorX = 120;
 		PhaseGConst->MaterialExpressionEditorY = 420;
 		Mat->GetExpressionCollection().AddExpression(PhaseGConst);
@@ -508,6 +556,7 @@ namespace SwashDemoHelpers
 		EdData->Specular.Connect(0, SpecConst);
 		EdData->Roughness.Connect(1, ShadeNode);
 		EdData->Normal.Connect(2, ShadeNode);
+		EdData->Opacity.Connect(6, ShadeNode);
 		EdData->WorldPositionOffset.Connect(0, WPONode);
 
 		Mat->SetMaterialUsage(MATUSAGE_Water);
@@ -538,9 +587,59 @@ namespace SwashDemoHelpers
 		UMaterialExpression* Zero = nullptr;
 		BuildUVNodes(Mat, MPC, SimUV, FFTUV, WorldPos, MPCOrigin, MPCSea, MPCFoam, Zero);
 
+		auto* CamPos = NewObject<UMaterialExpressionCameraPositionWS>(Mat);
+		CamPos->MaterialExpressionEditorX = -900;
+		CamPos->MaterialExpressionEditorY = 320;
+		Mat->GetExpressionCollection().AddExpression(CamPos);
+
+		auto* VertNormal = NewObject<UMaterialExpressionVertexNormalWS>(Mat);
+		VertNormal->MaterialExpressionEditorX = -900;
+		VertNormal->MaterialExpressionEditorY = 440;
+		Mat->GetExpressionCollection().AddExpression(VertNormal);
+
+		auto* SimUVPX = AddCustomNode(
+			Mat,
+			TEXT("ComputeSimUV_PX"),
+			CMOT_Float2,
+			TEXT("float stepUv = 1.35f / max(OriginExtent.w, 64.0f); return clamp(SimUV + float2(stepUv, 0.0f), 0.0f, 1.0f);"),
+			{ { TEXT("SimUV"), SimUV }, { TEXT("OriginExtent"), MPCOrigin } },
+			{},
+			-820, 480);
+
+		auto* SimUVMX = AddCustomNode(
+			Mat,
+			TEXT("ComputeSimUV_MX"),
+			CMOT_Float2,
+			TEXT("float stepUv = 1.35f / max(OriginExtent.w, 64.0f); return clamp(SimUV - float2(stepUv, 0.0f), 0.0f, 1.0f);"),
+			{ { TEXT("SimUV"), SimUV }, { TEXT("OriginExtent"), MPCOrigin } },
+			{},
+			-820, 600);
+
+		auto* SimUVPY = AddCustomNode(
+			Mat,
+			TEXT("ComputeSimUV_PY"),
+			CMOT_Float2,
+			TEXT("float stepUv = 1.35f / max(OriginExtent.w, 64.0f); return clamp(SimUV + float2(0.0f, stepUv), 0.0f, 1.0f);"),
+			{ { TEXT("SimUV"), SimUV }, { TEXT("OriginExtent"), MPCOrigin } },
+			{},
+			-820, 720);
+
+		auto* SimUVMY = AddCustomNode(
+			Mat,
+			TEXT("ComputeSimUV_MY"),
+			CMOT_Float2,
+			TEXT("float stepUv = 1.35f / max(OriginExtent.w, 64.0f); return clamp(SimUV - float2(0.0f, stepUv), 0.0f, 1.0f);"),
+			{ { TEXT("SimUV"), SimUV }, { TEXT("OriginExtent"), MPCOrigin } },
+			{},
+			-820, 840);
+
 		auto* SurfSample = AddRTParamSample(Mat, TEXT("SwashSurfaceTex"), SurfaceRT, SimUV, Zero, -600, -240);
-		auto* FoamSample = AddRTParamSample(Mat, TEXT("SwashFoamTex"), FoamRT, SimUV, Zero, -600, 0);
-		auto* SandSample = AddRTParamSample(Mat, TEXT("SwashSandStateTex"), SandStateRT, SimUV, Zero, -600, 240);
+		auto* FoamSample = AddRTParamSample(Mat, TEXT("SwashFoamTex"), FoamRT, SimUV, Zero, -600, -60);
+		auto* SandSample = AddRTParamSample(Mat, TEXT("SwashSandStateTex"), SandStateRT, SimUV, Zero, -600, 120);
+		auto* SandPXSample = AddRTParamSample(Mat, TEXT("SwashSandStateTex"), SandStateRT, SimUVPX, Zero, -600, 300);
+		auto* SandMXSample = AddRTParamSample(Mat, TEXT("SwashSandStateTex"), SandStateRT, SimUVMX, Zero, -600, 480);
+		auto* SandPYSample = AddRTParamSample(Mat, TEXT("SwashSandStateTex"), SandStateRT, SimUVPY, Zero, -600, 660);
+		auto* SandMYSample = AddRTParamSample(Mat, TEXT("SwashSandStateTex"), SandStateRT, SimUVMY, Zero, -600, 840);
 
 		FString SandWPOCode = TEXT(R"(
 			float2 originCm = OriginExtent.xy;
@@ -565,78 +664,232 @@ namespace SwashDemoHelpers
 			{},
 			-240, -200);
 
-		FString SandShadeCode = TEXT(R"(
+		FString SandShadeCode = FString(TEXT(R"(
 			float2 originCm = OriginExtent.xy;
 			float extentCm = max(OriginExtent.z, 100.0f);
+			float gridN = max(OriginExtent.w, 64.0f);
 			float2 relCm = WorldPos.xy - originCm;
 			float edgeDistCm = 0.5f * extentCm - max(abs(relCm.x), abs(relCm.y));
 			float domainMask = smoothstep(0.0f, 300.0f, edgeDistCm);
 
 			float2 worldM = WorldPos.xy * 0.01f;
+			float camDistM = length(WorldPos - CamPos) * 0.01f;
 			float seaZ = SeaTime.x;
 			float simTime = SeaTime.y;
+			float spanM = 2.0f * 1.35f * (extentCm * 0.01f / gridN);
 
 			// Outside domain: static equilibrium wetness near sea level
 			float fallbackWet = smoothstep(35.0f, -5.0f, WorldPos.z - seaZ);
-			float wet = lerp(fallbackWet, Sand.r, domainMask);
-			float swashMark = lerp(0.0f, Sand.g, domainMask);
-			float waterDepthM = lerp(0.0f, Surf.g, domainMask);
+			float wet = saturate(lerp(fallbackWet, Sand.r, domainMask));
+			float swashMark = saturate(lerp(0.0f, Sand.g, domainMask));
+			float waterDepthM = max(lerp(0.0f, Surf.g, domainMask), 0.0f);
+			float submerged = smoothstep(0.006f, 0.045f, waterDepthM);
 
-			// Smooth multi-scale sand grain & beach wind-ripple detail (no discrete floor() grid blocks)
-			float2 sg1 = worldM * 24.0f;
-			float2 sg2 = float2(worldM.x * 0.7f - worldM.y * 0.7f, worldM.x * 0.7f + worldM.y * 0.7f) * 52.0f;
-			float grainA = 0.5f + 0.5f * sin(sg1.x + sin(sg1.y * 1.3f)) * cos(sg1.y - sin(sg1.x * 0.9f));
-			float grainB = 0.5f + 0.5f * sin(sg2.x * 1.7f) * cos(sg2.y * 1.9f);
+			// True spatial gradients of dynamic WPO sand deformation, wetness, and smoothed swash marks
+			float2 wpoSlope = float2(SandPX.a - SandMX.a, SandPY.a - SandMY.a) * (domainMask / max(spanM, 1e-3f));
+			float2 gradWet = float2(SandPX.r - SandMX.r, SandPY.r - SandMY.r) * (domainMask / max(spanM, 1e-3f));
+			float mAvg = 0.25f * (SandPX.g + SandMX.g + SandPY.g + SandMY.g) * domainMask;
 
-			float3 drySand = float3(0.41f, 0.33f, 0.21f) * (0.91f + 0.12f * grainA + 0.06f * grainB);
-			// Backshore dune grass/pebble tint far above high-water mark (+2.8m+)
-			float duneTint = smoothstep(220.0f, 360.0f, WorldPos.z - seaZ);
-			drySand = lerp(drySand, float3(0.34f, 0.30f, 0.20f), duneTint * 0.55f);
+			// Multi-scale rotated granular sand noise (wrapped sin-less hash + analytic world-space gradient)
+			float freqs[5] = { 0.45f, 1.80f, 14.0f, 46.0f, 135.0f };
+			float amps[5]  = { 0.26f, 0.16f, 0.38f, 0.36f, 0.32f };
+			float2 basisX = float2(1.0f, 0.0f);
+			float2 basisY = float2(0.0f, 1.0f);
+			float macroSort = 0.0f;
+			float grainSignal = 0.0f;
+			float2 grainGrad = float2(0.0f, 0.0f);
 
-			// Wet sand physics: water film fills pore space -> internal reflection darkens albedo & drops roughness
-			float3 wetSand = drySand * float3(0.32f, 0.29f, 0.26f);
-			float3 sandCol = lerp(drySand, wetSand, saturate(wet));
-
-			// True 2D Voronoi stranded foam lace (swash marks along the receding waterline)
-			float2 swWarp = float2(
-				sin(worldM.x * 1.4f + cos(worldM.y * 1.1f)),
-				cos(worldM.y * 1.3f - sin(worldM.x * 1.2f))
-			) * 0.40f;
-			float2 sUv = worldM * 8.5f + swWarp;
-			float2 sCell = floor(sUv);
-			float2 sFrac = frac(sUv);
-			float sd1 = 8.0f, sd2 = 8.0f;
-			[unroll] for (int sy = -1; sy <= 1; ++sy)
+			[unroll] for (int oct = 0; oct < 5; ++oct)
 			{
-				[unroll] for (int sx = -1; sx <= 1; ++sx)
+				float freq = freqs[oct];
+				float amp = amps[oct];
+				float octFade = exp(-pow(camDistM * freq * 0.00075f, 2.0f));
+				float2 pRot = float2(dot(worldM, basisX), dot(worldM, basisY));
+				float2 gp = pRot * freq;
+				float2 gi = floor(gp);
+				float2 gf = frac(gp);
+				float2 gci = gi - floor(gi * (1.0f / 2048.0f)) * 2048.0f;
+				float2 gci1 = gci + float2(1.0f, 1.0f);
+				gci1 = gci1 - floor(gci1 * (1.0f / 2048.0f)) * 2048.0f;
+
+				float2 gu = gf * gf * (3.0f - 2.0f * gf);
+				float2 dgu = 6.0f * gf * (1.0f - gf);
+
+				float3 p00 = frac(float3(gci.x, gci.y, gci.x) * 0.1031f); p00 += dot(p00, p00.yzx + 33.33f);
+				float h00 = frac((p00.x + p00.y) * p00.z);
+				float3 p10 = frac(float3(gci1.x, gci.y, gci1.x) * 0.1031f); p10 += dot(p10, p10.yzx + 33.33f);
+				float h10 = frac((p10.x + p10.y) * p10.z);
+				float3 p01 = frac(float3(gci.x, gci1.y, gci.x) * 0.1031f); p01 += dot(p01, p01.yzx + 33.33f);
+				float h01 = frac((p01.x + p01.y) * p01.z);
+				float3 p11 = frac(float3(gci1.x, gci1.y, gci1.x) * 0.1031f); p11 += dot(p11, p11.yzx + 33.33f);
+				float h11 = frac((p11.x + p11.y) * p11.z);
+
+				float a0 = h00;
+				float b0 = h10 - h00;
+				float c0 = h01 - h00;
+				float d0 = h00 - h10 - h01 + h11;
+				float val = (a0 + b0 * gu.x + c0 * gu.y + d0 * gu.x * gu.y - 0.5f) * amp * octFade;
+				float2 dRot = float2((b0 + d0 * gu.y) * dgu.x, (c0 + d0 * gu.x) * dgu.y) * (amp * octFade * (0.45f + 0.15f * float(oct)));
+
+				if (oct < 2)
 				{
-					float2 g = float2((float)sx, (float)sy);
-					float2 cc = sCell + g;
-					float2 h2 = frac(sin(float2(dot(cc, float2(127.1f, 311.7f)), dot(cc, float2(269.5f, 183.3f)))) * 43758.5453f);
-					float2 r = g + (0.15f + 0.70f * h2) - sFrac;
-					float d = dot(r, r);
-					if (d < sd1) { sd2 = sd1; sd1 = d; }
-					else if (d < sd2) { sd2 = d; }
+					macroSort += val;
 				}
+				else
+				{
+					grainSignal += val;
+					grainGrad += basisX * dRot.x + basisY * dRot.y;
+				}
+
+				float2 nextX = float2(basisX.x * 0.8f - basisX.y * 0.6f, basisX.x * 0.6f + basisX.y * 0.8f);
+				float2 nextY = float2(-nextX.y, nextX.x);
+				basisX = nextX;
+				basisY = nextY;
 			}
-			float swVor = 1.0f - smoothstep(0.04f, 0.42f, sqrt(sd2) - sqrt(sd1));
-			float markAlpha = saturate(swashMark * smoothstep(0.22f, 0.78f, swVor + swashMark * 0.25f)) * 0.85f;
-			sandCol = lerp(sandCol, float3(0.84f, 0.83f, 0.80f), markAlpha);
 
-			// Underwater sand caustics when submerged in shallow water
-			float caust = pow(saturate(sin(worldM.x * 5.5f + simTime * 1.4f) * cos(worldM.y * 5.5f - simTime * 1.1f) * 0.5f + 0.5f), 4.0f);
-			sandCol *= 1.0f + caust * 0.35f * smoothstep(0.02f, 0.18f, waterDepthM) * smoothstep(2.0f, 0.3f, waterDepthM);
+			// Millimeter quartz/shell flecks and dark heavy-mineral specks in close-up
+			float2 fCell = floor(worldM * 190.0f);
+			fCell = fCell - floor(fCell * (1.0f / 2048.0f)) * 2048.0f;
+			float3 fp3 = frac(float3(fCell.x, fCell.y, fCell.x) * 0.1031f); fp3 += dot(fp3, fp3.yzx + 33.33f);
+			float fineH = frac((fp3.x + fp3.y) * fp3.z);
+			float fineFade = smoothstep(18.0f, 3.5f, camDistM);
+			float lightFleck = smoothstep(0.74f, 0.94f, fineH) * fineFade;
+			float darkSpeck = smoothstep(0.24f, 0.04f, fineH) * fineFade;
 
-			// Wet sand becomes glossy (roughness ~ 0.12) for glistening sky/sun specular reflections
-			float rough = lerp(0.86f, 0.12f, smoothstep(0.15f, 0.80f, wet));
-			rough = lerp(rough, 0.64f, markAlpha);
+			// Desaturated natural coastal buff-taupe quartz-feldspar sand (linear RGB)
+			float3 dryBase = lerp(float3(0.275f, 0.254f, 0.225f), float3(0.332f, 0.308f, 0.274f), saturate(0.5f + 0.85f * macroSort));
+			float duneTint = smoothstep(180.0f, 350.0f, WorldPos.z - seaZ);
+			dryBase = lerp(dryBase, float3(0.258f, 0.242f, 0.218f), duneTint * 0.60f);
+			float3 drySand = dryBase * (1.0f + grainSignal * 0.24f) * (1.0f - 0.28f * darkSpeck) + lightFleck * float3(0.052f, 0.050f, 0.045f);
+
+			// Two-stage physical wetting: capillary damp darkening -> pore-saturated film darkening (neutral taupe, no caramel shift)
+			float dampMask = smoothstep(0.04f, 0.56f, wet);
+			float filmMask = smoothstep(0.54f, 0.93f, wet);
+			float3 dampSand = drySand * float3(0.45f, 0.445f, 0.44f);
+			float3 wetSand = drySand * float3(0.35f, 0.35f, 0.355f);
+			float3 sandCol = lerp(lerp(drySand, dampSand, dampMask), wetSand, filmMask);
+		)")) + TEXT(R"(
+			// Geometric landscape slope used strictly for world-space normal (never inside UV projections)
+			float3 geoN = normalize(VertNormal);
+			float2 baseSlope = -geoN.xy / max(geoN.z, 0.18f);
+
+			// Distortion-free world-space domain-warped fBM for sinuous lacy tide lines & feathery stranded foam
+			float2 wUv = float2(worldM.x * 5.6f, worldM.y * 1.65f);
+			wUv.x += 0.70f * sin(worldM.y * 2.2f + cos(worldM.x * 2.6f)) + 0.32f * cos(worldM.y * 5.4f - worldM.x * 3.7f);
+			wUv.y += 0.42f * cos(worldM.x * 3.1f + sin(worldM.y * 1.8f));
+
+			float fbmWisp = 0.0f;
+			float fbmFine = 0.0f;
+			float wAmp = 0.52f;
+			float2 wp = wUv;
+			[unroll] for (int wo = 0; wo < 4; ++wo)
+			{
+				float2 wci = floor(wp);
+				float2 wcf = frac(wp);
+				float2 wcu = wcf * wcf * (3.0f - 2.0f * wcf);
+				float2 wc0 = wci - floor(wci * (1.0f / 2048.0f)) * 2048.0f;
+				float2 wc1 = wc0 + float2(1.0f, 1.0f);
+				wc1 = wc1 - floor(wc1 * (1.0f / 2048.0f)) * 2048.0f;
+
+				float3 q00 = frac(float3(wc0.x, wc0.y, wc0.x) * 0.1031f); q00 += dot(q00, q00.yzx + 33.33f);
+				float wh00 = frac((q00.x + q00.y) * q00.z);
+				float3 q10 = frac(float3(wc1.x, wc0.y, wc1.x) * 0.1031f); q10 += dot(q10, q10.yzx + 33.33f);
+				float wh10 = frac((q10.x + q10.y) * q10.z);
+				float3 q01 = frac(float3(wc0.x, wc1.y, wc0.x) * 0.1031f); q01 += dot(q01, q01.yzx + 33.33f);
+				float wh01 = frac((q01.x + q01.y) * q01.z);
+				float3 q11 = frac(float3(wc1.x, wc1.y, wc1.x) * 0.1031f); q11 += dot(q11, q11.yzx + 33.33f);
+				float wh11 = frac((q11.x + q11.y) * q11.z);
+
+				float wnv = lerp(lerp(wh00, wh10, wcu.x), lerp(wh01, wh11, wcu.x), wcu.y);
+				fbmWisp += wAmp * wnv;
+				if (wo >= 2)
+				{
+					fbmFine += (wAmp * 4.8f) * wnv;
+				}
+				wp = float2(wp.x * 1.68f - wp.y * 1.24f, wp.x * 1.24f + wp.y * 1.68f) + float2(13.7f, 29.3f);
+				wAmp *= 0.50f;
+			}
+			fbmWisp = saturate(fbmWisp);
+			fbmFine = saturate(fbmFine);
+
+			float wispRidge1 = pow(saturate(1.0f - abs(fbmWisp * 2.0f - 1.0f)), 2.4f);
+			float wispRidge2 = pow(saturate(1.0f - abs(fbmFine * 2.0f - 1.0f)), 2.2f);
+			float wispFroth = smoothstep(0.42f, 0.78f, fbmWisp * 0.58f + fbmFine * 0.42f);
+
+			// High-frequency non-circular aerated micro-froth grain (smooth value noise at 95/m)
+			float2 mfP = worldM * 95.0f;
+			float2 mfI = floor(mfP);
+			float2 mfF = frac(mfP);
+			float2 mfU = mfF * mfF * (3.0f - 2.0f * mfF);
+			float2 mc0 = mfI - floor(mfI * (1.0f / 2048.0f)) * 2048.0f;
+			float2 mc1 = mc0 + float2(1.0f, 1.0f);
+			mc1 = mc1 - floor(mc1 * (1.0f / 2048.0f)) * 2048.0f;
+			float3 mp00 = frac(float3(mc0.x, mc0.y, mc0.x) * 0.1031f); mp00 += dot(mp00, mp00.yzx + 33.33f);
+			float3 mp10 = frac(float3(mc1.x, mc0.y, mc1.x) * 0.1031f); mp10 += dot(mp10, mp10.yzx + 33.33f);
+			float3 mp01 = frac(float3(mc0.x, mc1.y, mc0.x) * 0.1031f); mp01 += dot(mp01, mp01.yzx + 33.33f);
+			float3 mp11 = frac(float3(mc1.x, mc1.y, mc1.x) * 0.1031f); mp11 += dot(mp11, mp11.yzx + 33.33f);
+			float mVal = lerp(
+				lerp(frac((mp00.x + mp00.y) * mp00.z), frac((mp10.x + mp10.y) * mp10.z), mfU.x),
+				lerp(frac((mp01.x + mp01.y) * mp01.z), frac((mp11.x + mp11.y) * mp11.z), mfU.x),
+				mfU.y);
+			float microFade = exp(-pow(camDistM * 95.0f * 0.00075f, 2.0f));
+			float frothMicro = lerp(0.82f, 0.55f + 0.45f * mVal, microFade);
+
+			float SmoothedMark = saturate(0.40f * swashMark + 0.60f * mAvg);
+			float wetEdgeBand = smoothstep(0.04f, 0.22f, wet) * smoothstep(0.92f, 0.40f, wet) * domainMask;
+			float wetCoord = wet * 13.0f + (fbmWisp - 0.5f) * 2.4f + (fbmFine - 0.5f) * 0.9f;
+			float contourWave = pow(saturate(0.5f + 0.5f * cos(wetCoord * 3.14159265f)), 5.0f);
+			float liveLip = saturate(Foam.r * 0.95f) * smoothstep(0.0002f, 0.003f, waterDepthM) * smoothstep(0.026f, 0.005f, waterDepthM) * domainMask;
+
+			// Bleached shell-grit / fine detritus tide-line trace
+			float tideBand = saturate(SmoothedMark * 1.10f + wetEdgeBand * contourWave * 0.55f) * (1.0f - submerged);
+			float gritPattern = saturate(wispRidge1 * 0.62f + wispRidge2 * 0.42f + contourWave * 0.38f);
+			float gritAlpha = saturate(tideBand * smoothstep(0.24f, 0.78f, gritPattern)) * 0.48f;
+			sandCol = lerp(sandCol, float3(0.425f, 0.404f, 0.370f), gritAlpha);
+
+			// Wispy stranded seafoam filaments & frothy tide lines
+			float foamSignal = max(SmoothedMark * 1.30f, liveLip) * (1.0f - submerged * 0.85f);
+			float strandMask = saturate(wispRidge1 * 0.68f + wispRidge2 * 0.42f + contourWave * 0.46f);
+			float thinWisps = smoothstep(0.05f, 0.36f, foamSignal) * smoothstep(0.34f, 0.82f, strandMask + foamSignal * 0.22f);
+			float thickWisps = smoothstep(0.30f, 0.80f, foamSignal) * wispFroth * (0.50f + 0.50f * contourWave);
+			float foamWispAlpha = saturate(max(thinWisps * 0.84f, thickWisps) * frothMicro * 0.90f);
+			float3 strandedFoamCol = lerp(float3(0.72f, 0.715f, 0.695f), float3(0.89f, 0.89f, 0.875f), saturate(foamSignal));
+			sandCol = lerp(sandCol, strandedFoamCol, foamWispAlpha);
+
+			// Subtle non-grid organic underwater caustics when submerged in clear shallow water
+			float2 cUv = worldM * 2.1f + float2(sin(worldM.y * 1.4f + simTime * 1.1f), cos(worldM.x * 1.3f - simTime * 0.9f)) * 0.65f;
+			float cWaveA = sin(cUv.x * 2.7f + cUv.y * 1.9f + simTime * 1.5f);
+			float cWaveB = sin(cUv.x * 1.8f - cUv.y * 2.9f - simTime * 1.2f);
+			float caust = pow(saturate(0.5f + 0.5f * cWaveA * cWaveB), 3.0f);
+			float caustMask = smoothstep(0.02f, 0.18f, waterDepthM) * smoothstep(2.0f, 0.3f, waterDepthM) * (1.0f - saturate(Foam.r * domainMask));
+			sandCol *= 1.0f + caust * 0.16f * caustMask;
+
+			// Roughness & Specular: matte dry sand, mirror-like wet film (Toksvig distance floor), no double specular underwater
+			float wetFilmRough = lerp(0.075f, 0.16f, saturate(camDistM / 90.0f));
+			float rough = lerp(lerp(0.90f, 0.50f, dampMask), wetFilmRough, filmMask);
+			rough = lerp(rough, 0.68f, submerged);
+			rough = lerp(rough, 0.78f, gritAlpha);
+			rough = lerp(rough, 0.56f, foamWispAlpha);
 			OutRoughness = rough;
 
-			// Micro-normal (ripples fade when saturated by swash)
-			float ripAmp = lerp(0.075f, 0.015f, wet);
-			float nx = cos(worldM.x * 16.0f + sin(worldM.y * 2.5f) * 2.2f) * ripAmp + (grainA - 0.5f) * 0.04f * (1.0f - wet);
-			float ny = (grainB - 0.5f) * 0.04f * (1.0f - wet);
-			OutNormal = normalize(float3(nx, ny, 1.0f));
+			float spec = lerp(lerp(0.27f, 0.30f, dampMask), 0.36f, filmMask);
+			spec = lerp(spec, 0.22f, submerged);
+			spec = lerp(spec, 0.32f, foamWispAlpha);
+			OutSpecular = spec;
+
+			// True world-space normal: geometric landscape slope + dynamic WPO slope + distortion-free wind ripples / grain / foam micro-relief
+			float windMask = pow(saturate(1.0f - wet * 1.45f), 2.0f) * (1.0f - submerged) * smoothstep(45.0f, 10.0f, camDistM);
+			float ripPhase = worldM.x * 32.0f + worldM.y * 4.5f + 2.6f * sin(worldM.y * 1.7f + macroSort * 3.2f) + 1.1f * cos(worldM.x * 2.3f - worldM.y * 2.9f);
+			float2 ripDir = normalize(float2(1.0f, 0.14f + 0.12f * cos(worldM.y * 1.7f)));
+			float ripSlope = cos(ripPhase + 0.38f * sin(ripPhase)) * 0.095f * windMask;
+			float2 swashUndul = float2(cos(worldM.x * 2.1f + sin(worldM.y * 1.7f)), sin(worldM.y * 2.4f - cos(worldM.x * 1.5f))) * 0.012f * (1.0f - filmMask * 0.45f);
+			float grainNormWeight = lerp(0.24f, 0.022f, filmMask) * (1.0f - submerged * 0.6f);
+			float2 wetDir = (dot(gradWet, gradWet) > 1e-6f) ? normalize(-gradWet) : float2(1.0f, 0.0f);
+			float2 foamSlope = (wetDir * (wispRidge1 - 0.5f) + float2(-wetDir.y, wetDir.x) * (wispRidge2 - 0.5f)) * (0.12f * foamWispAlpha);
+
+			float2 microSlope = ripDir * ripSlope + swashUndul + grainGrad * grainNormWeight;
+			float2 totalSlope = baseSlope + wpoSlope + microSlope + foamSlope;
+			OutNormal = normalize(float3(-totalSlope.x, -totalSlope.y, 1.0f));
 
 			return sandCol;
 		)");
@@ -648,31 +901,32 @@ namespace SwashDemoHelpers
 			SandShadeCode,
 			{
 				{ TEXT("WorldPos"), WorldPos },
+				{ TEXT("CamPos"), CamPos },
+				{ TEXT("VertNormal"), VertNormal },
 				{ TEXT("OriginExtent"), MPCOrigin },
 				{ TEXT("SeaTime"), MPCSea },
 				{ TEXT("Surf"), SurfSample },
-				{ TEXT("Sand"), SandSample }
+				{ TEXT("Foam"), FoamSample },
+				{ TEXT("Sand"), SandSample },
+				{ TEXT("SandPX"), SandPXSample },
+				{ TEXT("SandMX"), SandMXSample },
+				{ TEXT("SandPY"), SandPYSample },
+				{ TEXT("SandMY"), SandMYSample }
 			},
 			{
+				{ TEXT("OutSpecular"), CMOT_Float1 },
 				{ TEXT("OutRoughness"), CMOT_Float1 },
 				{ TEXT("OutNormal"), CMOT_Float3 }
 			},
 			-200, 120);
 
-		auto* SpecConst = NewObject<UMaterialExpressionConstant>(Mat);
-		SpecConst->R = 0.55f;
-		SpecConst->MaterialExpressionEditorX = 120;
-		SpecConst->MaterialExpressionEditorY = 80;
-		Mat->GetExpressionCollection().AddExpression(SpecConst);
-
 		UMaterialEditorOnlyData* EdData = Mat->GetEditorOnlyData();
 		EdData->BaseColor.Connect(0, ShadeNode);
-		EdData->Specular.Connect(0, SpecConst);
-		EdData->Roughness.Connect(1, ShadeNode);
-		EdData->Normal.Connect(2, ShadeNode);
+		EdData->Specular.Connect(1, ShadeNode);
+		EdData->Roughness.Connect(2, ShadeNode);
+		EdData->Normal.Connect(3, ShadeNode);
 		EdData->WorldPositionOffset.Connect(0, WPONode);
 
-		Mat->SetMaterialUsage(MATUSAGE_Water);
 		Mat->PreEditChange(nullptr);
 		Mat->PostEditChange();
 		SaveAssetPackage(Mat);
@@ -1079,12 +1333,13 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		// 2. Create persistent RenderTarget assets
 		UTextureRenderTarget2D* SurfaceRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashSurface"), 512, RTF_RGBA32f, TA_Clamp);
 		UTextureRenderTarget2D* FoamRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashFoam"), 512, RTF_RGBA16f, TA_Clamp);
+		UTextureRenderTarget2D* DriftRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashDrift"), 512, RTF_RGBA32f, TA_Clamp);
 		UTextureRenderTarget2D* SandStateRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashSandState"), 512, RTF_RGBA16f, TA_Clamp);
 		UTextureRenderTarget2D* FFTDispRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashFFTDisp"), 256, RTF_RGBA16f, TA_Wrap);
 		UTextureRenderTarget2D* FFTNormRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashFFTNormal"), 256, RTF_RGBA16f, TA_Wrap);
 
 		// 3. Build Materials & Boulder Mesh
-		UMaterial* OceanMat = SwashDemoHelpers::BuildOceanMaterial(MPC, SurfaceRT, FoamRT, FFTDispRT, FFTNormRT);
+		UMaterial* OceanMat = SwashDemoHelpers::BuildOceanMaterial(MPC, SurfaceRT, FoamRT, DriftRT, FFTDispRT, FFTNormRT);
 		UMaterial* LandscapeMat = SwashDemoHelpers::BuildLandscapeMaterial(MPC, SurfaceRT, FoamRT, SandStateRT);
 		UMaterial* BoulderMat = SwashDemoHelpers::BuildBoulderMaterial(MPC, FoamRT);
 		UStaticMesh* BoulderMesh = SwashDemoHelpers::BuildGraniteBoulderMesh(BoulderMat);
@@ -1107,7 +1362,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 
 		// 4A. Create WaterZone & WaterBodyOcean FIRST (deferred so bAffectsLandscape=false before WaterBrush triggers)
 		AWaterZone* WaterZone = World->SpawnActor<AWaterZone>(FVector(0.0f, 0.0f, 0.0f), FRotator::ZeroRotator);
-		WaterZone->SetZoneExtent(FVector2D(30000.0, 30000.0));
+		WaterZone->SetZoneExtent(FVector2D(120000.0, 120000.0));
 		WaterZone->SetRenderTargetResolution(FIntPoint(512, 512));
 		if (UWaterMeshComponent* WaterMesh = WaterZone->GetWaterMeshComponent())
 		{
@@ -1133,7 +1388,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			{
 				OceanComp->bAffectsLandscape = false;
 				OceanComp->SetWaterMaterial(OceanMat);
-				OceanComp->SetOceanExtent(FVector2D(30000.0, 30000.0));
+				OceanComp->SetOceanExtent(FVector2D(120000.0, 120000.0));
 
 				// Place island spline far inland behind the backshore dunes (+95m..+115m) so the WaterMesh
 				// covers the entire foreshore swash run-up zone continuously!
@@ -1226,33 +1481,40 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			}
 		}
 
-		// 4D. Natural Late-Afternoon Coastal Lighting & Atmosphere
-		ADirectionalLight* Sun = World->SpawnActor<ADirectionalLight>(FVector(0.0f, 0.0f, 500.0f), FRotator(-26.0f, -152.0f, 0.0f));
+		// 4D. Natural Late-Afternoon Golden-Hour Coastal Lighting & Atmosphere
+		ADirectionalLight* Sun = World->SpawnActor<ADirectionalLight>(FVector(0.0f, 0.0f, 500.0f), FRotator(-16.0f, -18.0f, 0.0f));
 		if (UDirectionalLightComponent* SunComp = Cast<UDirectionalLightComponent>(Sun->GetLightComponent()))
 		{
-			SunComp->SetIntensity(8.5f);
-			SunComp->SetLightColor(FLinearColor(1.0f, 0.90f, 0.76f));
+			SunComp->SetIntensity(10.0f);
+			SunComp->SetLightColor(FLinearColor(1.0f, 0.93f, 0.82f));
 			SunComp->bAtmosphereSunLight = true;
 			SunComp->bUseTemperature = true;
-			SunComp->Temperature = 5400.0f;
+			SunComp->Temperature = 5200.0f;
 		}
 
-		World->SpawnActor<AActor>(ASkyAtmosphere::StaticClass());
+		ASkyAtmosphere* SkyAtmos = World->SpawnActor<ASkyAtmosphere>();
+		if (USkyAtmosphereComponent* SkyAtmosComp = SkyAtmos ? SkyAtmos->GetComponent() : nullptr)
+		{
+			SkyAtmosComp->SetMieScatteringScale(0.0035f);
+			SkyAtmosComp->SetMieAnisotropy(0.78f);
+		}
+
 		ASkyLight* SkyLight = World->SpawnActor<ASkyLight>();
 		if (USkyLightComponent* SkyComp = SkyLight->GetLightComponent())
 		{
 			SkyComp->bRealTimeCapture = true;
 			SkyComp->bLowerHemisphereIsBlack = false;
-			SkyComp->Intensity = 1.25f;
+			SkyComp->Intensity = 1.15f;
 			SkyComp->RecaptureSky();
 		}
 
 		AExponentialHeightFog* Fog = World->SpawnActor<AExponentialHeightFog>();
 		if (UExponentialHeightFogComponent* FogComp = Fog->GetComponent())
 		{
-			FogComp->SetFogDensity(0.00025f);
-			FogComp->SetFogHeightFalloff(0.05f);
-			FogComp->SetFogInscatteringColor(FLinearColor(0.55f, 0.70f, 0.88f));
+			FogComp->SetFogDensity(0.00012f);
+			FogComp->SetFogHeightFalloff(0.08f);
+			FogComp->SetStartDistance(4000.0f);
+			FogComp->SetFogInscatteringColor(FLinearColor(0.62f, 0.74f, 0.86f));
 		}
 
 		APostProcessVolume* PPV = World->SpawnActor<APostProcessVolume>();
@@ -1260,15 +1522,17 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		PPV->Settings.bOverride_AutoExposureMethod = true;
 		PPV->Settings.AutoExposureMethod = EAutoExposureMethod::AEM_Histogram;
 		PPV->Settings.bOverride_AutoExposureMinBrightness = true;
-		PPV->Settings.AutoExposureMinBrightness = 0.6f;
+		PPV->Settings.AutoExposureMinBrightness = 0.7f;
 		PPV->Settings.bOverride_AutoExposureMaxBrightness = true;
-		PPV->Settings.AutoExposureMaxBrightness = 1.4f;
+		PPV->Settings.AutoExposureMaxBrightness = 1.5f;
 		PPV->Settings.bOverride_AutoExposureSpeedUp = true;
 		PPV->Settings.AutoExposureSpeedUp = 100.0f;
 		PPV->Settings.bOverride_AutoExposureSpeedDown = true;
 		PPV->Settings.AutoExposureSpeedDown = 100.0f;
 		PPV->Settings.bOverride_AutoExposureBias = true;
-		PPV->Settings.AutoExposureBias = 0.25f;
+		PPV->Settings.AutoExposureBias = 0.0f;
+		PPV->Settings.bOverride_BloomIntensity = true;
+		PPV->Settings.BloomIntensity = 0.25f;
 
 		// 4E. Spawn ASwashShoreSimulationActor centered on the shoreline (-10m..+70m? Center at X = -10m so -50m offshore sandbar to +30m beach dunes!)
 		ASwashShoreSimulationActor* SwashActor = World->SpawnActor<ASwashShoreSimulationActor>(FVector(-1000.0f, 0.0f, 0.0f), FRotator::ZeroRotator);
@@ -1280,15 +1544,17 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		SwashActor->TargetMPC = MPC;
 		SwashActor->SurfaceRT = SurfaceRT;
 		SwashActor->FoamRT = FoamRT;
+		SwashActor->DriftRT = DriftRT;
 		SwashActor->SandStateRT = SandStateRT;
 		SwashActor->FFTDisplacementRT = FFTDispRT;
 		SwashActor->FFTNormalRT = FFTNormRT;
-		SwashActor->SwellSettings.SignificantHeightMeters = 0.65f;
-		SwashActor->SwellSettings.PeriodSeconds = 7.4f;
+		SwashActor->SwellSettings.SignificantHeightMeters = 0.48f;
+		SwashActor->SwellSettings.PeriodSeconds = 7.7f;
 		SwashActor->SwellSettings.DirectionDegrees = -9.0f;
-		SwashActor->WindSettings.WindSpeed = 8.0f;
+		SwashActor->WindSettings.WindSpeed = 4.2f;
+		SwashActor->WindSettings.ChoppyScale = 0.52f;
 		SwashActor->RimMeters = 10.0f;
-		SwashActor->FoamGain = 0.90f;
+		SwashActor->FoamGain = 0.85f;
 
 		// Rebuild WaterZone & WaterBodyOcean
 		UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: [1] OceanComp->UpdateAll"));
@@ -1323,7 +1589,24 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 	{
 		FString MapFile = FPackageName::LongPackageNameToFilename(MapPackageName, FPackageName::GetMapPackageExtension());
 		UPackage* LoadedPkg = LoadPackage(nullptr, *MapPackageName, LOAD_None);
-		World = UWorld::FindWorldInPackage(LoadedPkg);
+		World = LoadedPkg ? UWorld::FindWorldInPackage(LoadedPkg) : nullptr;
+		// A loaded map is not initialized: without InitWorld its persistent level is not registered and
+		// TActorIterator finds no actors, so -SkipBuild captures silently did nothing.
+		if (World)
+		{
+			World->AddToRoot();
+			World->WorldType = EWorldType::Editor;
+			if (!World->bIsWorldInitialized)
+			{
+				World->InitWorld(UWorld::InitializationValues()
+					.AllowAudioPlayback(false)
+					.RequiresHitProxies(false)
+					.CreateNavigation(false)
+					.CreateAISystem(false)
+					.ShouldSimulatePhysics(false)
+					.SetTransactional(false));
+			}
+		}
 	}
 
 	if (bCapture && World)
@@ -1450,7 +1733,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		}
 	}
 
-	if (World && bBuildDemo)
+	if (World)
 	{
 		World->CleanupWorld();
 		World->RemoveFromRoot();

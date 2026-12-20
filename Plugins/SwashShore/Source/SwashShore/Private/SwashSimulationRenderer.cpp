@@ -233,9 +233,9 @@ public:
 		SHADER_PARAMETER(float, FoamGain)
 		SHADER_PARAMETER(float, FoamLife)
 		SHADER_PARAMETER(uint32, DriftResetMask)
-		SHADER_PARAMETER(float, DriftCycle)
 		SHADER_PARAMETER(uint32, ResetFlag)
 		SHADER_PARAMETER(FVector2f, SimOriginMeters)
+		SHADER_PARAMETER(uint32, RaftBlock)
 		SHADER_PARAMETER(uint32, ImpulseCount)
 		SHADER_PARAMETER_ARRAY(FVector4f, ImpulsePosRadLift, [SWASH_SHADER_MAX_IMPULSES])
 		SHADER_PARAMETER_ARRAY(FVector4f, ImpulseVelFoam, [SWASH_SHADER_MAX_IMPULSES])
@@ -245,9 +245,11 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float>, TerrainHeightTex)
 		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float>, SolidHeightTex)
 		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, SandStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, RaftInTex)
 		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, FoamOutTex)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, DriftOutTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, FlowOutTex)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -256,6 +258,28 @@ public:
 	}
 };
 IMPLEMENT_GLOBAL_SHADER(FSwashSurfFoamCS, "/Plugin/SwashShore/Private/SwashSurfFoam.usf", "CS_SurfFoam", SF_Compute);
+
+// Foam raft velocity: wet-weighted mean flow per block of ~37 cm, blurred across blocks
+class FSwashRaftCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FSwashRaftCS);
+	SHADER_USE_PARAMETER_STRUCT(FSwashRaftCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(uint32, GridSize)
+		SHADER_PARAMETER(uint32, RaftBlock)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, WaterStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, FlowInTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RaftOutTex)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FSwashRaftCS, "/Plugin/SwashShore/Private/SwashSurfFoam.usf", "CS_Raft", SF_Compute);
 
 class FSwashComposeSurfaceCS : public FGlobalShader
 {
@@ -325,6 +349,7 @@ void FSwashSimulationGPUResources::ReleaseAll()
 	DriftState[1].SafeRelease();
 	SandState[0].SafeRelease();
 	SandState[1].SafeRelease();
+	RaftState.SafeRelease();
 	TerrainHeightRHI.SafeRelease();
 	SolidHeightRHI.SafeRelease();
 	FFTH0.SafeRelease();
@@ -397,6 +422,7 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 				GPUResources->DriftState[1].SafeRelease();
 				GPUResources->SandState[0].SafeRelease();
 				GPUResources->SandState[1].SafeRelease();
+				GPUResources->RaftState.SafeRelease();
 				GPUResources->TerrainHeightRHI.SafeRelease();
 				GPUResources->SolidHeightRHI.SafeRelease();
 				GPUResources->AllocatedGridSize = GridSize;
@@ -465,6 +491,12 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 				EnsurePooledTexture(GraphBuilder, GPUResources->SandState[1], TEXT("Swash.Sand1"), GridSize, PF_FloatRGBA, bTmp)
 			};
 			bAnyNew |= bTmp;
+
+			// Foam raft velocity per block of ~37 cm (upstream RAFT_BLOCK). Starts at zero, which leaves the
+			// drift on the plain surface velocity; never forces a simulation reset by itself.
+			const uint32 RaftBlock = uint32(FMath::Max(2, FMath::RoundToInt(0.375f * float(GridSize) / FMath::Max(Input.SimExtentMeters, 1.0f))));
+			const int32 RaftSize = FMath::DivideAndRoundUp(GridSize, int32(RaftBlock));
+			FRDGTextureRef RaftRDG = EnsurePooledTexture(GraphBuilder, GPUResources->RaftState, TEXT("Swash.Raft"), RaftSize, PF_FloatRGBA, bTmp);
 
 			FRDGTextureRef TerrainRDG = RegisterExternalTexture(GraphBuilder, GPUResources->TerrainHeightRHI, TEXT("Swash.TerrainHeight"));
 			FRDGTextureRef SolidRDG = RegisterExternalTexture(GraphBuilder, GPUResources->SolidHeightRHI, TEXT("Swash.SolidHeight"));
@@ -673,6 +705,9 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 			// -----------------------------------------------------------------
 			// 3. Surf, Breaking Foam, Drift & Sand Wetness Update
 			// -----------------------------------------------------------------
+			FRDGTextureRef FlowRDG = GraphBuilder.CreateTexture(
+				FRDGTextureDesc::Create2D(FIntPoint(GridSize, GridSize), PF_FloatRGBA, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV),
+				TEXT("Swash.Flow"));
 			{
 				TShaderMapRef<FSwashSurfFoamCS> FoamCS(ShaderMap);
 				auto* Params = GraphBuilder.AllocParameters<FSwashSurfFoamCS::FParameters>();
@@ -683,7 +718,7 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 				Params->FoamGain = Input.FoamGain;
 				Params->FoamLife = Input.FoamLife;
 				Params->DriftResetMask = Input.DriftResetMask;
-				Params->DriftCycle = Input.DriftCycle;
+				Params->RaftBlock = RaftBlock;
 				Params->ResetFlag = bDoReset ? 1u : 0u;
 				Params->SimOriginMeters = Input.SimOriginMeters;
 				Params->ImpulseCount = ImpulseCount;
@@ -698,11 +733,26 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 				Params->TerrainHeightTex = GraphBuilder.CreateSRV(TerrainRDG);
 				Params->SolidHeightTex = GraphBuilder.CreateSRV(SolidRDG);
 				Params->SandStateTex = GraphBuilder.CreateSRV(SandRDG[0]);
+				Params->RaftInTex = GraphBuilder.CreateSRV(RaftRDG);
 				Params->LinearClampSampler = LinearClamp;
 				Params->FoamOutTex = GraphBuilder.CreateUAV(FoamRDG[1]);
 				Params->DriftOutTex = GraphBuilder.CreateUAV(DriftRDG[1]);
+				Params->FlowOutTex = GraphBuilder.CreateUAV(FlowRDG);
 
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Swash.Surf.Foam"), FoamCS, Params, FIntVector(Groups, Groups, 1));
+			}
+
+			// Raft velocity from this frame's flow, for the drift of the next one
+			{
+				TShaderMapRef<FSwashRaftCS> RaftCS(ShaderMap);
+				auto* Params = GraphBuilder.AllocParameters<FSwashRaftCS::FParameters>();
+				Params->GridSize = GridSize;
+				Params->RaftBlock = RaftBlock;
+				Params->WaterStateTex = GraphBuilder.CreateSRV(WaterRDG[WaterIdx]);
+				Params->FlowInTex = GraphBuilder.CreateSRV(FlowRDG);
+				Params->RaftOutTex = GraphBuilder.CreateUAV(RaftRDG);
+				const int32 RaftGroups = FMath::DivideAndRoundUp(RaftSize, 8);
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Swash.Surf.Raft"), RaftCS, Params, FIntVector(RaftGroups, RaftGroups, 1));
 			}
 
 			// Sand update reads FoamRDG[1] and writes SandRDG[1]
@@ -756,6 +806,7 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 			// Copy outputs to Unreal UTextureRenderTarget2D targets
 			CopyRDGToRenderTarget(GraphBuilder, SurfaceOutRDG, Input.SurfaceRT, TEXT("Swash.RT.Surface"));
 			CopyRDGToRenderTarget(GraphBuilder, FoamRenderOutRDG, Input.FoamRT, TEXT("Swash.RT.Foam"));
+			CopyRDGToRenderTarget(GraphBuilder, DriftRDG[1], Input.DriftRT, TEXT("Swash.RT.Drift"));
 			CopyRDGToRenderTarget(GraphBuilder, SandRDG[1], Input.SandStateRT, TEXT("Swash.RT.SandState"));
 			CopyRDGToRenderTarget(GraphBuilder, FFTDisplacementRDG, Input.FFTDisplacementRT, TEXT("Swash.RT.FFTDisplacement"));
 			CopyRDGToRenderTarget(GraphBuilder, FFTNormalRDG, Input.FFTNormalRT, TEXT("Swash.RT.FFTNormal"));
@@ -769,6 +820,7 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 			GraphBuilder.QueueTextureExtraction(DriftRDG[0], &GPUResources->DriftState[1]);
 			GraphBuilder.QueueTextureExtraction(SandRDG[1], &GPUResources->SandState[0]);
 			GraphBuilder.QueueTextureExtraction(SandRDG[0], &GPUResources->SandState[1]);
+			GraphBuilder.QueueTextureExtraction(RaftRDG, &GPUResources->RaftState);
 			GraphBuilder.QueueTextureExtraction(FFTH0RDG, &GPUResources->FFTH0);
 
 			GraphBuilder.Execute();

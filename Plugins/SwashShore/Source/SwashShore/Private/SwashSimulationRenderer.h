@@ -24,7 +24,6 @@ struct FSwashSimulationFrameInput
 	float FoamGain = 1.0f;
 	float FoamLife = 5.5f;
 	uint32 DriftResetMask = 0u;
-	float DriftCycle = 0.0f;
 	bool bReset = false;
 	bool bReinitFFT = false;
 	int32 SubSteps = 6;
@@ -40,6 +39,7 @@ struct FSwashSimulationFrameInput
 
 	FTextureRenderTargetResource* SurfaceRT = nullptr;
 	FTextureRenderTargetResource* FoamRT = nullptr;
+	FTextureRenderTargetResource* DriftRT = nullptr;
 	FTextureRenderTargetResource* SandStateRT = nullptr;
 	FTextureRenderTargetResource* FFTDisplacementRT = nullptr;
 	FTextureRenderTargetResource* FFTNormalRT = nullptr;
@@ -60,6 +60,7 @@ public:
 	TRefCountPtr<IPooledRenderTarget> FoamState[2];
 	TRefCountPtr<IPooledRenderTarget> DriftState[2];
 	TRefCountPtr<IPooledRenderTarget> SandState[2];
+	TRefCountPtr<IPooledRenderTarget> RaftState; // foam raft velocity per block, read next frame
 	FTextureRHIRef TerrainHeightRHI;
 	FTextureRHIRef SolidHeightRHI;
 
