@@ -29,8 +29,9 @@ Real-time GPU **ocean, breaking surf, swash, and wet/deformable sand** simulatio
    - Synthesizes a tileable `256x256` spectral ocean displacement (`RT_SwashFFTDisp`) and surface normal/Jacobian-folding whitecap map (`RT_SwashFFTNormal`) using Stockham radix-2 GPU IFFT compute passes (`CS_InitSpectrum`, `CS_UpdateSpectrum`, `CS_FFTHorizontal`, `CS_FFTVertical`, `CS_FFTFinalize`).
    - Attenuates smoothly in very shallow surf while blending seamlessly with `AWaterBodyOcean`'s far-distance mesh to the horizon.
 3. **Breaking Bore Foam, Splash & Rock Wetline (`SwashSurfFoam.usf`)**:
-   - Detects breaking wave bores via surface-rise celerity vs local gravity wave speed, solid obstacle slams (`SwashSolid` boulders), and advancing swash tips (`CS_SurfFoam`).
-   - Advects foam, subsurface bubbles, suspended sediment, and rock wetlines (`Foam.a` climb height) via Catmull-Rom 9-tap sharp advection, rendered in `M_SwashOcean` using UE `MSM_SingleLayerWater` + 2-scale 2D Voronoi cellular seafoam lace (`CS_ComposeSurface`).
+   - Detects breaking wave bores via surface-rise celerity vs local gravity wave speed, solid obstacle slams (`SwashSolid` boulders), and advancing swash tips (`CS_SurfFoam`). A depth limit (crest height above sea level ≥ ~0.2–0.4 of the still-water depth) keeps the dispersion-free solver from reading steepened offshore swell as breaking.
+   - Advects foam, subsurface bubbles, suspended sediment, and rock wetlines (`Foam.a` climb height) via Catmull-Rom 9-tap sharp advection, rendered in `M_SwashOcean` using UE `MSM_SingleLayerWater`.
+   - Foam look ported from upstream's `foam.wgsl` (`SwashFoamLook.ush`): the foam density is compared against a baked, drift-advected lace, with millimetre-scale bubble rafts, large domes and a sub-pixel response table. These look-up textures are baked on the GPU once per process at level start (`SwashFoamBake.usf`, `USwashFoamTextureSubsystem`, about half a second) instead of being stored as assets.
 4. **Wet Sand, Swash Marks & Deformable Topography (`SwashSandSim.usf`)**:
    - Tracks pore saturation wetness (`Sand.r`), capillary wicking, patchy drainage, stranded swash-mark foam lace (`Sand.g`), infiltration/exfiltration seepage (`Sand.b`), and interactive sand height deltas (`Sand.a`) with moisture-dependent angle-of-repose slumping (`CS_SandUpdate`).
    - Drives `ALandscape` vertex displacement, wet-sand albedo darkening, glossy specular reflections, and underwater caustics in `M_SwashBeachLandscape`.
@@ -57,9 +58,11 @@ UnrealShore/
 │       ├── M_SwashBeachLandscape.uasset
 │       ├── M_SwashBoulder.uasset
 │       ├── SM_GraniteBoulder.uasset
-│       └── RT_Swash*.uasset (Surface, Foam, SandState, FFTDisp, FFTNormal)
-├── Docs/Screenshots/
-│   └── 01_shoreline_overview.png .. 05_offshore_fft_seam.png
+│       ├── T_SwashFoamPlaceholder.uasset  (stand-in until the foam textures are baked at runtime)
+│       └── RT_Swash*.uasset (Surface, Foam, Drift, SandState, FFTDisp, FFTNormal)
+├── Docs/
+│   ├── Phase1_Realism_Plan.md, Phase2_Foam_Spray_Plan.md, Shore_Simulation_Literature.md
+│   └── Screenshots/01_shoreline_overview.png .. 05_offshore_fft_seam.png
 ├── Plugins/SwashShore/
 │   ├── SwashShore.uplugin
 │   ├── Shaders/Private/
@@ -67,9 +70,11 @@ UnrealShore/
 │   │   ├── SwashFFT.usf
 │   │   ├── SwashWaterSim.usf
 │   │   ├── SwashSurfFoam.usf
-│   │   └── SwashSandSim.usf
+│   │   ├── SwashSandSim.usf
+│   │   ├── SwashFoamBake.usf    # GPU bake of the foam look-up textures
+│   │   └── SwashFoamLook.ush    # foam look library (port of upstream foam.wgsl)
 │   └── Source/
-│       ├── SwashShore/         # Runtime simulation actor, RDG renderer, USwashWaterWaves
+│       ├── SwashShore/         # Runtime simulation actor, RDG renderer, USwashWaterWaves, foam bake subsystem
 │       └── SwashShoreEditor/   # SwashDemoBuilderCommandlet
 └── Source/
     ├── UnrealShore/
@@ -88,19 +93,57 @@ UnrealShore/
 
 ---
 
-## Building & Running (Unreal Engine 5.8)
+## Building & Running the Demo (Unreal Engine 5.8)
 
-1. **Build `UnrealShoreEditor`** (requires UE 5.8 and MSVC Build Tools):
-   ```powershell
-   E:\EpicGames\UE_5.8\Engine\Build\BatchFiles\Build.bat UnrealShoreEditor Win64 Development -Project="f:\GitHub\UnrealShore\UnrealShore.uproject" -WaitMutex -FromMsBuild
-   ```
-2. **Open the Demo Scene in Unreal Editor**:
-   Launch `UnrealEditor.exe "f:\GitHub\UnrealShore\UnrealShore.uproject"` and open `/Game/Maps/SwashBeachDemo` (simulations run live in the viewport via `bSimulateInEditor = true` or during PIE).
-3. **Regenerate Demo Assets / Map via Commandlet** (optional):
-   ```powershell
-   E:\EpicGames\UE_5.8\Engine\Binaries\Win64\UnrealEditor-Cmd.exe "f:\GitHub\UnrealShore\UnrealShore.uproject" -run=SwashDemoBuilder -BuildDemo -AllowCommandletRendering -RenderOffscreen -unattended -nop4 -nosplash -NoSound
-   ```
-   (Note: offline `SceneCapture2D` inside commandlet mode omits `UWaterMeshComponent` / `SingleLayerWater` passes, so full-scene screenshots should be captured in the main Editor viewport loop.)
+### Prerequisites
+- Windows 10/11 x64 and a DirectX 12 (SM6) GPU.
+- **Unreal Engine 5.8**, from the Epic Games Launcher or built from source. Below, `<UE_ROOT>` is the engine folder, for example `C:\Program Files\Epic Games\UE_5.8`.
+- **Visual Studio 2022** (or its Build Tools) with the *Desktop development with C++* and *Game development with C++* workloads and a Windows 10/11 SDK.
+- The engine plugins `Water`, `Landmass`, `EditorScriptingUtilities` and `PythonScriptPlugin` (shipped with the engine and enabled by `UnrealShore.uproject`).
+
+### 1. Get the code
+```powershell
+git clone https://github.com/Tzeentchnet/Swash-UnrealEngine.git UnrealShore
+cd UnrealShore
+```
+Below, `<PROJECT>` is the full path of `UnrealShore.uproject` in that folder.
+
+### 2. Build the editor target
+```powershell
+& "<UE_ROOT>\Engine\Build\BatchFiles\Build.bat" UnrealShoreEditor Win64 Development -Project="<PROJECT>" -WaitMutex
+```
+It should end with `Result: Succeeded`. Alternatively, double-click `UnrealShore.uproject` and accept the prompt to rebuild the missing modules, or right-click it → *Generate Visual Studio project files* and build `UnrealShoreEditor` / `Development Editor` in Visual Studio.
+
+### 3. Run the demo
+- **In the editor:** open `UnrealShore.uproject`. `/Game/Maps/SwashBeachDemo` is the startup map. The simulation runs live in the viewport (`bSimulateInEditor`); press **Play** to run it in PIE.
+- **As a standalone game window** (no editor UI, the closest to a shipped build):
+  ```powershell
+  & "<UE_ROOT>\Engine\Binaries\Win64\UnrealEditor.exe" "<PROJECT>" -game -windowed -ResX=1600 -ResY=900
+  ```
+  Fly with **WASD** and the mouse, **E / Q** up and down. The `` ` `` key opens the console; `quit` exits.
+
+On the first simulation step the log shows `SwashShore: foam textures baked in …`: the foam look-up textures are generated on the GPU then (about half a second, once per process).
+
+### 4. Regenerate the demo content (after changing materials or the demo layout)
+The materials, `MPC_SwashShore`, render targets, landscape, boulders and the map are generated by the `SwashDemoBuilder` commandlet in `SwashShoreEditor`. Edits to the material code in `SwashDemoBuilderCommandlet.cpp` only take effect after this step. Close the editor first; it re-saves the assets.
+```powershell
+& "<UE_ROOT>\Engine\Binaries\Win64\UnrealEditor-Cmd.exe" "<PROJECT>" -run=SwashDemoBuilder -BuildDemo -AllowCommandletRendering -RenderOffscreen -unattended -nop4 -nosplash -NoSound
+```
+The log ends with `MaterialCheck M_SwashOcean Errors=0 ShaderMapComplete=1` (and the same for the landscape and boulder materials) and `Success - 0 error(s)`.
+
+### 5. Offline simulation check and captures (optional)
+```powershell
+& "<UE_ROOT>\Engine\Binaries\Win64\UnrealEditor-Cmd.exe" "<PROJECT>" -run=SwashDemoBuilder -SkipBuild -CaptureScreenshots -AllowCommandletRendering -RenderOffscreen -unattended -nop4 -nosplash -NoSound
+```
+- Steps the GPU simulation for 14.5 s without re-saving assets, logs `SimCheck` (max depth, foam, wetness) and a `FoamBand` foam/depth profile across the shore, and writes five captures to `Saved/SwashDemoCaptures` (`-OutputDir=<folder>` to change).
+- Add `-FoamTimeline` to step 60 s instead and log the share of offshore cells with foam every second (useful when tuning breaking).
+- The captures use `SceneCapture2D`, which lights the `SingleLayerWater` surface differently from the game (some views show the water black). Judge the look in the editor or the standalone game.
+
+### Troubleshooting
+- **`Unable to build while Live Coding is active`:** close the editor and any running game, or press `Ctrl+Alt+F11` in the editor to use Live Coding instead.
+- **Commandlet crashes with `Assertion failed: GGlobalShaderMap[Platform]`:** `-AllowCommandletRendering -RenderOffscreen` are missing; the commandlet needs the renderer.
+- **Map path rewritten to `C:/Program Files/Git/Game/...`:** Git Bash converts arguments starting with `/`. Use PowerShell or `cmd`, or leave the map out (it is the default map).
+- **Red "Lumen is enabled, but has no ray tracing data" text:** the project uses Lumen without mesh distance fields. It does not affect the simulation; enable *Generate Mesh Distance Fields* (or hardware ray tracing) in Project Settings → Rendering to remove it.
 
 ---
 

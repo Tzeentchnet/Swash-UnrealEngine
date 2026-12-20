@@ -10,7 +10,7 @@ Review of [Zicore/swash](https://github.com/Zicore/swash) from its first public 
 
 | Upstream (present since `f7cdc84`) | Port today |
 | --- | --- |
-| Baked, tileable foam textures (`src/render/foam/foamBake.wgsl`) and the runtime foam look library (`src/shaders/foam.wgsl`) | Procedural fBM + Voronoi Custom node in `M_SwashOcean` |
+| Baked, tileable foam textures (`src/render/foam/foamBake.wgsl`) and the runtime foam look library (`src/shaders/foam.wgsl`) | Procedural fBM + Voronoi Custom node in `M_SwashOcean` (replaced in Step 2) |
 | Drift advected by a smoothed **raft velocity** (`raft` kernel, `foam_RAFT_FOLLOW = 0.8`) | Drift advected by the raw cell velocity |
 | **Drift relaxation** where a phase is stretched beyond ~2:1 (`foam_drift_relax`) | None: lace tears into threads in shear |
 | Drift phase **restarts from zero** (`foam_drift_restart`) | Restarts at `(DriftCycle, 0)` and skips dry cells |
@@ -30,6 +30,8 @@ Upstream commits after `f7cdc84`, and their relevance:
 ---
 
 ## 2. Step 1: Solver-Side Drift & Sand Fixes
+
+**Status: done** (`d3c9e8f`).
 
 Prerequisite for the baked foam look: without it the lace is drawn into threads and phase switches show.
 
@@ -53,6 +55,18 @@ Prerequisite for the baked foam look: without it the lace is drawn into threads 
 ---
 
 ## 3. Step 2: Baked Foam Look in `M_SwashOcean`
+
+**Status: done.** Differences from the plan below:
+- **Baked at runtime, not stored as assets.** `USwashFoamTextureSubsystem` (`SwashFoamTextures.h/.cpp`, an engine subsystem) runs the `SwashFoamBake.usf` passes (`SwashBakeFoamTextures`, `SwashFoamBake.h/.cpp`) the first time a simulation pushes its material parameters, builds the mip chains on the CPU and keeps the four textures as transient `UTexture2D`s. It takes about 0.2–0.6 s once per process and the actor binds the textures to the ocean MIDs. As assets, the 2048² RGBA16F lace alone was 38 MB. `M_SwashOcean` holds `T_SwashFoamPlaceholder` (4×4) as the parameter default.
+- **Lace orientation:** the "steepened toward the beach" ranking runs along +X (texture u), because the demo beach rises along +X.
+- **Whitecaps:** the FFT Jacobian whitecap is passed as extra density, `saturate((FFTNorm.w − 0.30) · 0.80) · smoothstep(0.8, 2.5, depth)`, standing in for upstream's `waves.whitecap`.
+- **Cost control:** `detail = 1 − smoothstep(30 m, 50 m, camera distance)` turns off glints and foam self-shadowing; raft, froth and domes drop out by themselves once their bubbles are smaller than a pixel. `foam_height` WPO is not ported.
+- **Sun:** `SunDirection` and `SunRadiance` in `MPC_SwashShore`, pushed by the actor from the level's sun (`ADirectionalLight`, preferring the atmosphere sun light).
+
+Fixes found while checking the new look in the running game (not part of the plan):
+- **Depth-limited breaking** (`CS_SurfFoam`): the shallow-water solver has no dispersion, so the 0.48 m swell steepened into fronts the bore test read as breaking 30–45 m offshore in 3–4 m of water, every wave period. Breaking now also needs the crest above sea level to reach a share of the still-water depth, `smoothstep(0.18, 0.40, (z − SeaLevel) / max(SeaLevel − bed, 0.05))`. `SeaLevelMeters` is now bound for this pass (it was declared but read 0).
+- **Domain-masked sim normal** (`SwashOceanShade`): outside the simulated square the clamped `RT_SwashSurface` lookup stretched the edge cells' slope over all open water beyond, which flashed pale cyan with every swell passing the edge. The sim slope is now weighted by `domainMask`, like every other simulation input.
+- **Diagnostics:** the `SwashDemoBuilder` capture run logs a `FoamBand` foam/depth profile across the shore, and `-FoamTimeline` logs the offshore foam share every second over 60 s.
 
 ### A. Bake once in `SwashDemoBuilderCommandlet` → `Content/Swash/T_SwashFoam*`
 Port `foamBake.wgsl` to an HLSL global-shader set (`SwashFoamBake.usf`), dispatched through RDG and read back into `UTexture2D` assets (mips by box filter, which suits these linear quantities):
@@ -125,4 +139,5 @@ Upstream's spray is a bespoke WebGPU particle system (compacted pool, 7 particle
 ## 6. Verification
 1. `UnrealShoreEditor Win64 Development` builds via `Build.bat` with exit code `0`.
 2. `SwashDemoBuilder -SkipBuild -CaptureScreenshots -AllowCommandletRendering -RenderOffscreen` compiles all global shaders without errors, runs the simulation and writes captures, without re-saving assets.
-3. Step 2 onward: `SwashDemoBuilder -BuildDemo` regenerates `M_SwashOcean` and the baked textures, and the captures are compared against `Docs/Screenshots`.
+3. Step 2 onward: `SwashDemoBuilder -BuildDemo` regenerates `M_SwashOcean` (`MaterialCheck … Errors=0 ShaderMapComplete=1`); the foam textures are baked when the simulation starts (`SwashShore: foam textures baked in …`).
+4. The look is judged in the running game or editor, not in the commandlet captures: `SceneCapture2D` lights `SingleLayerWater` differently.
