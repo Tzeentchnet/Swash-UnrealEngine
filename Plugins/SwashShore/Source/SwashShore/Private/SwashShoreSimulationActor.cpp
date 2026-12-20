@@ -12,6 +12,11 @@
 #include "LandscapeProxy.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialParameterCollection.h"
+#include "NiagaraComponent.h"
+#include "NiagaraEmitterInstance.h"
+#include "NiagaraSystemInstance.h"
+#include "NiagaraSystemInstanceController.h"
+#include "NiagaraSystem.h"
 #include "WaterBodyOceanActor.h"
 #include "WaterBodyOceanComponent.h"
 
@@ -43,8 +48,83 @@ void ASwashShoreSimulationActor::BeginPlay()
 	bPendingReset = true;
 }
 
+void ASwashShoreSimulationActor::EnsureSprayComponent()
+{
+	const bool bWanted = bSpray && SpraySystem != nullptr && GetWorld() != nullptr;
+	if (!bWanted)
+	{
+		if (SprayComponent && SprayComponent->IsActive())
+		{
+			SprayComponent->Deactivate();
+		}
+		return;
+	}
+	if (!SprayComponent)
+	{
+		// Transient, so neither the editor nor the map keeps it: every simulation makes its own on its first step.
+		SprayComponent = NewObject<UNiagaraComponent>(this, TEXT("SprayComponent"), RF_Transient);
+		SprayComponent->SetupAttachment(GetRootComponent());
+		SprayComponent->SetAutoActivate(false);
+		SprayComponent->SetAsset(SpraySystem);
+		SprayComponent->RegisterComponent();
+	}
+	else if (SprayComponent->GetAsset() != SpraySystem)
+	{
+		SprayComponent->SetAsset(SpraySystem);
+	}
+	if (!SprayComponent->IsActive())
+	{
+		SprayComponent->Activate(true);
+	}
+}
+
+FVector ASwashShoreSimulationActor::GetViewerLocation() const
+{
+	// The spray is sampled finely around the viewer: the camera of the last frame drawn, in the game and the editor.
+	if (const UWorld* World = GetWorld())
+	{
+		if (World->ViewLocationsRenderedLastFrame.Num() > 0)
+		{
+			return World->ViewLocationsRenderedLastFrame[0];
+		}
+	}
+	return GetActorLocation() + FVector(0.0, 0.0, SeaLevelZ + 300.0);
+}
+
+FSwashSprayStats ASwashShoreSimulationActor::GetSprayStats() const
+{
+	FSwashSprayStats Stats;
+	if (GPUResources.IsValid())
+	{
+		Stats.LastLaunches = int32(GPUResources->SprayLastLaunches.load());
+		Stats.PeakLaunches = int32(GPUResources->SprayPeakLaunches.load());
+		const uint32 Samples = GPUResources->SpraySamples.load();
+		Stats.Samples = int32(Samples);
+		Stats.MeanLaunches = Samples > 0 ? float(double(GPUResources->SpraySampledLaunches.load()) / double(Samples)) : 0.0f;
+	}
+	if (SprayComponent)
+	{
+		if (FNiagaraSystemInstanceControllerConstPtr Controller = SprayComponent->GetSystemInstanceController())
+		{
+			if (FNiagaraSystemInstance* Instance = Controller->GetSystemInstance_Unsafe())
+			{
+				for (const FNiagaraEmitterInstanceRef& Emitter : Instance->GetEmitters())
+				{
+					Stats.Particles += Emitter->GetNumParticles();
+				}
+			}
+		}
+	}
+	return Stats;
+}
+
 void ASwashShoreSimulationActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	if (SprayComponent)
+	{
+		SprayComponent->DestroyComponent();
+		SprayComponent = nullptr;
+	}
 	if (GPUResources.IsValid())
 	{
 		TSharedPtr<FSwashSimulationGPUResources, ESPMode::ThreadSafe> ResCopy = GPUResources;
@@ -245,6 +325,15 @@ void ASwashShoreSimulationActor::CaptureTerrainAndSolids()
 		}
 	}
 
+	int32 SolidCells = 0;
+	float SolidTop = -1000.0f;
+	for (const float Top : CachedSolidsMeters)
+	{
+		SolidCells += Top > -999.0f;
+		SolidTop = FMath::Max(SolidTop, Top);
+	}
+	UE_LOG(LogTemp, Display, TEXT("SwashShore: captured terrain and %d solid actors (%d cells, highest top %.2f m)"), SolidActors.Num(), SolidCells, SolidTop);
+
 	bPendingTerrainUpload = true;
 }
 
@@ -427,6 +516,15 @@ void ASwashShoreSimulationActor::StepSimulation(float DeltaSeconds)
 	FrameInput.bReinitFFT = bPendingFFTReinit;
 	FrameInput.SubSteps = SubSteps;
 	FrameInput.WindSettings = WindSettings;
+
+	EnsureSprayComponent();
+	FrameInput.bSprayEnabled = bSpray && SprayGain > 0.0f;
+	FrameInput.SprayGain = SprayGain;
+	FrameInput.SprayEyeMeters = FVector3f(GetViewerLocation() * 0.01);
+	{
+		const float WindRad = FMath::DegreesToRadians(WindSettings.WindDirectionDegrees);
+		FrameInput.SprayWindMeters = FVector2f(FMath::Cos(WindRad), FMath::Sin(WindRad)) * WindSettings.WindSpeed;
+	}
 
 	if (CachedWaveAsset)
 	{

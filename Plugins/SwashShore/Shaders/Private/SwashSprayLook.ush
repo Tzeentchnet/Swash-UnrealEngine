@@ -1,0 +1,188 @@
+// Copyright UnrealShore. Adapted from Zicore/swash src/render/spray/drops.wgsl and light.wgsl (MIT).
+// Look of one spray sprite for M_SwashSpray (unlit translucent, Niagara sprites).
+// Upstream draws its spray in screen pixels; here the sprite renderer sizes and aligns the quad
+// (NiagaraDataInterfaceSwashSpray.ush Move) and pixel coverage keeps sub-pixel drops from flickering.
+// Inputs from the particle: Dyn0 = (kind, air, seed, age / life), Dyn1 = (radius m, tear, shape, length / width),
+// Color.a = opacity times pixel coverage. Radiance is in the units of MPC SunRadiance (sun illuminance).
+
+#ifndef SWASH_SPRAY_LOOK_USH
+#define SWASH_SPRAY_LOOK_USH
+
+static const float SwashSprayLookPi = 3.14159265f;
+
+float SwashSprayLookHash(float X)
+{
+	return frac(sin(X * 12.9898f) * 43758.5453f);
+}
+
+// Radiance of the whole disc of a clear drop per unit sun illuminance, against the angle between
+// the sun's ray and the view ray (T_SwashDropPhase, a port of optics.ts).
+float3 SwashSprayLookPhase(Texture2D PhaseTex, SamplerState PhaseSampler, float3 Dir, float3 Sun)
+{
+	float U = acos(clamp(dot(Dir, Sun), -1.0f, 1.0f)) / SwashSprayLookPi;
+	return PhaseTex.SampleLevel(PhaseSampler, float2(U, 0.5f), 0.0f).rgb;
+}
+
+// Sky above, sand or sea below, as a drop sees it (spray_env, z up).
+float3 SwashSprayLookEnv(float3 D, float3 Sun, float3 E, float3 Ambient, float3 Ground)
+{
+	float Glow = pow(max(dot(D, Sun), 0.0f), 8.0f);
+	float3 Sky = Ambient / SwashSprayLookPi * lerp(1.45f, 0.72f, sqrt(max(D.z, 0.0f))) + E * 0.05f * Glow;
+	return lerp(Ground, Sky, smoothstep(-0.03f, 0.05f, D.z));
+}
+
+// Mean radiance of the surroundings over the disc of a drop, which turns the world upside down (spray_env_mean).
+float3 SwashSprayLookEnvMean(float3 D, float3 Sun, float3 E, float3 Ambient, float3 Ground)
+{
+	float Y = abs(D.z);
+	float Share = 0.475f + 0.464f * sign(D.z) * (1.0f - pow(1.0f - Y, 2.4f));
+	float3 Up = normalize(float3(D.xy, max(D.z, 0.0f) + 0.12f));
+	return SwashSprayLookEnv(Up, Sun, E, Ambient, Ground) * Share + Ground * (0.95f - Share);
+}
+
+// Milky, bubble filled water: a diffuse ball that also lets some light through (spray_white).
+float3 SwashSprayLookWhite(float3 Dir, float3 Sun, float3 E, float3 Ambient)
+{
+	float C = clamp(-dot(Dir, Sun), -1.0f, 1.0f);
+	float A = acos(C);
+	float Ball = (2.0f / 3.0f) * (sin(A) + (SwashSprayLookPi - A) * C) / SwashSprayLookPi;
+	return 0.82f / SwashSprayLookPi * (E * (Ball + 0.30f) + Ambient * 0.90f);
+}
+
+// Share of the sprite's place that a disc of radius R covers while its centre runs from -S to S along y.
+float SwashSprayLookCover(float2 Q, float R, float S, float AA)
+{
+	float C = sqrt(max(R * R - Q.x * Q.x, 0.0f));
+	float Span = max(S, 0.02f);
+	float Overlap = max(min(Q.y + C, Span) - max(Q.y - C, -Span), 0.0f);
+	float Edge = saturate((R - abs(Q.x)) / AA + 0.5f);
+	return min(Overlap / (2.0f * Span), 1.0f) * Edge;
+}
+
+float3 SwashSprayShade(
+	float4 Dyn0, float4 Dyn1, float4 PColor, float2 UV, float3 ToCamera, float3 SunDir, float3 SunRad,
+	Texture2D PhaseTex, SamplerState PhaseSampler, Texture2D VeilTex, SamplerState VeilSampler,
+	float Time, float Fade, out float OutOpacity)
+{
+	int Kind = int(Dyn0.x + 0.5f);
+	float Air = Dyn0.y;
+	float Seed = Dyn0.z;
+	float Tear = Dyn1.y;
+	float Shape = Dyn1.z;
+	float Aspect = max(Dyn1.w, 1.0f);
+	float Opacity = PColor.a;
+
+	float3 Dir = -normalize(ToCamera);
+	float3 Sun = normalize(SunDir + float3(0.0f, 0.0f, 1e-4f));
+	float3 E = SunRad * smoothstep(-0.02f, 0.05f, Sun.z);
+	// Sky and beach for the shade side; the scene's sky light is not available to an unlit sprite.
+	float3 Ambient = SunRad.g * float3(0.16f, 0.21f, 0.30f);
+	float3 Ground = float3(0.60f, 0.53f, 0.42f) / SwashSprayLookPi * (E * max(Sun.z, 0.0f) + Ambient) * 0.8f;
+
+	// Sprite place: x across (in half widths), y along the alignment.
+	float2 R = UV * 2.0f - 1.0f;
+	float3 Color = float3(0.0f, 0.0f, 0.0f);
+	float Alpha = 0.0f;
+
+	if (Kind == 2)
+	{
+		// Mist: a soft cloud of fine droplets torn into wisps.
+		float D = dot(R, R);
+		if (D < 1.0f)
+		{
+			float2 Turn = float2(frac(Seed * 7.0f), frac(Seed * 31.0f));
+			float Sn, Cs;
+			sincos(Seed * 44.0f, Sn, Cs);
+			float2 Spun = float2(Cs * R.x - Sn * R.y, Sn * R.x + Cs * R.y);
+			float Wisp = VeilTex.Sample(VeilSampler, Spun * 0.13f + Turn).r;
+			float Tau = Opacity * Shape * exp(-2.6f * D) * (1.0f - D) * clamp(Wisp * 3.2f - 0.75f, 0.0f, 1.8f);
+			Alpha = (1.0f - exp(-Tau)) * Fade;
+			Color = E * (SwashSprayLookPhase(PhaseTex, PhaseSampler, Dir, Sun) + 0.02f) + Ambient * 0.20f;
+		}
+	}
+	else if (Kind == 4)
+	{
+		// Torn sheet: a film that breaks up into threads and drops while it flies (spray_drop_fs veil).
+		float2 P = float2(R.y, R.x);
+		float Ends = 1.0f - dot(P, P);
+		if (Ends > 0.0f)
+		{
+			float2 TexUV = float2(P.x * 0.15f * clamp(Shape, 1.0f, 3.0f), P.y * 0.19f) + float2(frac(Seed * 13.0f), frac(Seed * 47.0f));
+			float4 T = VeilTex.Sample(VeilSampler, TexUV);
+			float Body = Ends * 0.80f + (T.r - 0.5f) * 1.25f + (T.g - 0.5f) * 0.65f + (T.a - 0.5f) * 0.35f;
+			float Wear = Tear * 1.25f - 0.02f;
+			float Soft = 0.18f;
+			float Film = smoothstep(Wear, Wear + 2.0f * Soft, Body);
+			// Where the film is gone, drops remain for a while.
+			float Loose = smoothstep(Wear - 0.55f, Wear - 0.05f, Body) * smoothstep(0.1f, 0.35f, Tear);
+			float Gone = lerp(0.30f, 1.02f, Tear);
+			float Beads = smoothstep(Gone, Gone + 0.17f, T.b) * Loose;
+			// Freshly torn water is still clear; it turns white as it fills with air.
+			float Thick = saturate((Body - Wear) * 1.5f);
+			float Froth = clamp(Air * (0.25f + 2.2f * Tear) + 0.55f * Thick - 0.12f, 0.08f, 1.0f);
+			float Cover = max(Film * lerp(0.42f, 0.95f, max(Froth, Thick * 0.6f)), Beads * 0.85f);
+			Cover *= smoothstep(1.0f, 0.85f, Tear) * smoothstep(0.0f, 0.25f, Ends);
+
+			float3 Mean = E * SwashSprayLookPhase(PhaseTex, PhaseSampler, Dir, Sun);
+			float Thin = 1.0f - Film * 0.7f;
+			float Dent = clamp(0.80f + (T.r - 0.5f) * 1.1f + (T.g - 0.5f) * 0.4f, 0.4f, 1.15f);
+			float Lit = max(-dot(Dir, Sun), 0.0f);
+			float3 Milk = 0.86f / SwashSprayLookPi * (E * (Lit * 0.95f * Dent + 0.20f + 0.16f * Thin)
+				+ Ambient * (0.60f + 0.35f * saturate(-Dir.z)) * (0.4f + 0.6f * Dent)) + Mean * 0.30f * Thin;
+			// Clear water mostly lets the scene through: it shows as a faint, sunlit film.
+			float White = max(Froth, Beads * (1.0f - Film) * 0.6f);
+			float Hold = White + (1.0f - White) * 0.10f;
+			Color = (White * Milk + (1.0f - White) * Mean * 0.8f) / max(Hold, 1e-3f);
+			Alpha = Cover * Hold * Opacity * Fade;
+		}
+	}
+	else
+	{
+		// Drops (0) and strings (1): a ball swept along its streak, or a thread that pinches into beads.
+		float2 Q = float2(R.x, R.y * Aspect);
+		float AA = max(fwidth(Q.x), 1e-3f);
+		float Cover = 0.0f;
+		if (Kind == 1)
+		{
+			float Half = max(Aspect - 1.0f, 0.0f);
+			int Count = int(clamp(Shape, 1.0f, 6.0f) + 0.5f);
+			float Sum = 0.0f;
+			for (int i = 0; i < 6; ++i)
+			{
+				if (i < Count)
+				{
+					float H = SwashSprayLookHash(float(i) * 17.3f + Seed * 613.0f);
+					float At = ((float(i) + 0.5f + 0.5f * (H - 0.5f)) / float(Count) * 2.0f - 1.0f) * Half;
+					float Size = lerp(0.45f, 1.0f, frac(H * 7.7f));
+					float Dist = length(Q - float2(0.0f, At));
+					Sum += saturate((Size - Dist) / AA + 0.5f);
+				}
+			}
+			Cover = min(Sum, 1.0f);
+			if (Tear < 1.0f)
+			{
+				// Before it tears, a thread joins the beads.
+				float Taper = 1.0f - smoothstep(0.55f, 1.0f, abs(Q.y) / max(Half, 0.5f));
+				float Neck = (0.55f + 0.25f * sin(Q.y * 1.1f + Seed * 30.0f)) * Taper * (1.0f - Tear);
+				float Thread = saturate((Neck - abs(Q.x)) / AA + 0.5f) * step(abs(Q.y), Half + 0.5f);
+				Cover = max(Cover, Thread);
+			}
+		}
+		else
+		{
+			Cover = SwashSprayLookCover(Q, 1.0f, Aspect - 1.0f, AA);
+		}
+		// Big drops wobble, so each one flashes now and then instead of shining evenly.
+		float Beat = sin(Time * lerp(40.0f, 90.0f, Seed) + Seed * 251.0f);
+		float Twinkle = 0.45f + 2.6f * pow(max(Beat, 0.0f), 6.0f);
+		float3 Clear = E * (SwashSprayLookPhase(PhaseTex, PhaseSampler, Dir, Sun) + 0.018f) * Twinkle
+			+ SwashSprayLookEnvMean(Dir, Sun, E, Ambient, Ground);
+		Color = lerp(Clear, SwashSprayLookWhite(Dir, Sun, E, Ambient), Air);
+		Alpha = Cover * Opacity;
+	}
+
+	OutOpacity = saturate(Alpha);
+	return Color;
+}
+
+#endif

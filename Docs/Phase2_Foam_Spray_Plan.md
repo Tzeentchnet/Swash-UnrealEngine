@@ -131,6 +131,24 @@ Port from `surf.wgsl` at HEAD. The `faces` pass that reshapes the drawn bore is 
 
 ## 5. Step 4: Spray via Niagara
 
+**Status: first pass done.** Not yet judged at length in the running game. Differences from the plan below:
+- **Launches are computed on the simulation side, not in Niagara.** Instead of exporting the flow texture, `CS_SprayEmit` (`SwashSpray.usf`, a port of `spray_surf`) runs in the simulation's render graph after `CS_SurfFoam`. It reads the transient flow, `RT_SwashRoller`, the water state and the stone heights. Upstream's rules need a random number of events per sample and several pieces per event (a tongue is 4–6 scraps plus flicks), which a spawn module reading textures cannot express. The pass appends launches (position, radius, velocity, life, axis, seed, stretch, kind, air) to a persistent buffer of 6144.
+- **Data interface `UNiagaraDataInterfaceSwashSpray`** (GPU only, `NiagaraDataInterfaceSwashSpray.ush`):
+  - `Launch` claims the next launch with an atomic counter, or returns `Valid = false` with a negative lifetime.
+  - `Move` ports `spray_move`: drag (Schiller–Naumann), wind with height, mist that follows the air, and torn sheets with more drag. Drops stick to stones (55 %) or bounce off them, and land on, or are swallowed by, water or sand. `Move` also gives the sprite its size, alignment, opacity and two dynamic parameters.
+  - The interface finds the simulation through the component's owner (else the first simulation actor in the world) and binds its pooled GPU resources.
+- **`NS_SwashSpray`** is built by the commandlet (`SwashSprayAssets.cpp`), with the module scripts `NMS_SwashSprayLaunch` and `NMS_SwashSprayMove` written as graphs. It is one GPU emitter: `EmitterState`, `SpawnPerFrame` 6144, the two modules, and a sprite renderer aligned to `SpriteAlignment` and sorted by distance. Pixel coverage keeps sub-pixel drops from flickering, which upstream does with `SPRAY_MIN_PX`. Spawns that find no launch die in the spawn script. `ASwashShoreSimulationActor::SpraySystem` names the system, and the actor creates the component.
+- **Kinds ported:** drop, string, torn sheet (veil) and mist. Not ported: the sand kinds (thrown sand, sheaf, heap) and the crown and jet sheets of thrown stones.
+- **Look, `M_SwashSpray`** (unlit translucent, `SwashSprayLook.ush`):
+  - The drop phase lookup and `spray_white` are as planned. Strings show beads joined by a thread until they tear. Torn sheets threshold the veil pattern by age, as in `drops.wgsl`. Mist is a wisp of the veil pattern.
+  - Simplifications: no shadows (upstream uses the shadow map and the wave's own shade). Sky and ground light are estimated from `SunRadiance`. Clear water is drawn mostly transparent instead of refracting the picture behind it. Large drops are not drawn as glass balls.
+- **Seen so far:** a temporary test fountain in view of shot 02 showed drops, strings, a milky tongue and mist drawn as intended. The first runs showed almost no natural spray. Two demo bugs, not the spray, were the cause:
+  - **Terrain:** `EvaluateBeachHeightCm` called `FMath::SmoothStep(-24, -60, Xs)`. UE's `SmoothStep` needs A < B and returned 1 for every Xs > −60, so the whole foreshore lay 1.8 m too deep, with an underwater step at the waterline. The sandbar never tripped the swell, and every boulder in the water was submerged. It is now `SmoothStep(24, 60, -Xs)`.
+  - **Water over stones:** `CS_ComposeSurface` dropped dry cells 5 cm below the lowest neighbouring bed. On a boulder that bed is the stone's top, so a water-shaded skin covered every exposed stone. Dry cells on stone now drop to the sand under it, inside the rock.
+  - With both fixed, the beach tour launches about 34 pieces per frame (peaks about 500). The spray demo (`-BuildDemo -SprayDemo`, map `SwashSprayDemo`) launches about 210 per frame, with peaks near the 6144 buffer. Its tour shows tongues and drop bursts off the rock faces as each bore arrives.
+- **Diagnostics:** the commandlet logs `ModuleCheck` and `NiagaraCheck` when it builds the system. `SprayCheck` (launches read back from the GPU) is logged after the commandlet's warm-up and at each capture-tour shot. In the commandlet, Niagara does not run. Its loaded world also finds none of the boulders with line traces (`… 0 cells`), so it has no stone hits; the game does.
+- Landing rings and specks: not done.
+
 Upstream's spray is a bespoke WebGPU particle system (compacted pool, 7 particle kinds, own quad rendering with depth and shadows, landing marks). Rebuild it in Niagara rather than porting it.
 - **Bake in the commandlet:**
   - `T_SwashDropPhase` (512×1 RGB): port `optics.ts` `phaseTable`, geometric optics of a water ball with Fresnel and dispersion at n = 1.3312 / 1.3340 / 1.3395, softened 1.6°.
@@ -152,3 +170,4 @@ Upstream's spray is a bespoke WebGPU particle system (compacted pool, 7 particle
 2. `SwashDemoBuilder -SkipBuild -CaptureScreenshots -AllowCommandletRendering -RenderOffscreen` compiles all global shaders without errors, runs the simulation and writes captures, without re-saving assets.
 3. Step 2 onward: `SwashDemoBuilder -BuildDemo` regenerates `M_SwashOcean` (`MaterialCheck … Errors=0 ShaderMapComplete=1`); the foam textures are baked when the simulation starts (`SwashShore: foam textures baked in …`).
 4. The look is judged in the running game or editor, not in the commandlet captures: `SceneCapture2D` lights `SingleLayerWater` differently.
+5. Step 4 onward: `-BuildDemo` also logs `MaterialCheck M_SwashSpray Errors=0 ShaderMapComplete=1` and `NiagaraCheck NS_SwashSpray Errors=0 Valid=1`; the capture tour logs `SprayCheck` with launches above zero.

@@ -31,7 +31,7 @@ void USwashCaptureTour::Tick(float DeltaTime)
 	// Poses match the SwashDemoBuilder capture shots. Each view is held for three seconds before its
 	// screenshot so auto exposure and temporal AA settle after the camera cut; the first view waits
 	// until several swell periods have reached the beach.
-	static const FStep Steps[] =
+	static const FStep BeachSteps[] =
 	{
 		{ 22.0, EStep::Pose,   FVector(1950.0, -2500.0, 720.0), FRotator(-14.0f, 134.0f, 0.0f), 68.0f, nullptr },
 		{ 25.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("01_shoreline_overview") },
@@ -47,10 +47,35 @@ void USwashCaptureTour::Tick(float DeltaTime)
 		{ 44.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("05_offshore_fft_horizon") },
 		{ 46.0, EStep::Quit,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, nullptr },
 	};
+	// SwashSprayDemo: the reef in the inner surf. Spray comes in bursts as each bore reaches the rocks,
+	// so every view takes a series of shots.
+	static const FStep SpraySteps[] =
+	{
+		{ 22.0, EStep::Pose,   FVector(-100.0, 0.0, 160.0), FRotator(-6.0f, 180.0f, 0.0f), 50.0f, nullptr },
+		{ 25.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_01_reef_a") },
+		{ 26.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_01_reef_b") },
+		{ 27.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_01_reef_c") },
+		{ 28.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_01_reef_d") },
+		{ 29.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_01_reef_e") },
+		{ 30.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_01_reef_f") },
+		{ 31.0, EStep::Pose,   FVector(-950.0, -1300.0, 170.0), FRotator(-5.0f, 84.0f, 0.0f), 45.0f, nullptr },
+		{ 34.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_02_flank_a") },
+		{ 35.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_02_flank_b") },
+		{ 36.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_02_flank_c") },
+		{ 37.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_02_flank_d") },
+		{ 38.0, EStep::Pose,   FVector(400.0, -900.0, 450.0), FRotator(-15.0f, 144.0f, 0.0f), 55.0f, nullptr },
+		{ 41.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_03_overview_a") },
+		{ 42.5, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_03_overview_b") },
+		{ 44.0, EStep::Shot,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, TEXT("spray_03_overview_c") },
+		{ 46.0, EStep::Quit,   FVector::ZeroVector, FRotator::ZeroRotator, 0.0f, nullptr },
+	};
 
 	UWorld* World = GetWorld();
 	APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
-	if (!PC || NextStep >= UE_ARRAY_COUNT(Steps))
+	const bool bSprayDemo = World && World->GetMapName().Contains(TEXT("SwashSprayDemo"));
+	const FStep* Steps = bSprayDemo ? SpraySteps : BeachSteps;
+	const int32 NumSteps = bSprayDemo ? UE_ARRAY_COUNT(SpraySteps) : UE_ARRAY_COUNT(BeachSteps);
+	if (!PC || NextStep >= NumSteps)
 	{
 		return;
 	}
@@ -75,7 +100,7 @@ void USwashCaptureTour::Tick(float DeltaTime)
 	}
 
 	const double Elapsed = World->GetTimeSeconds() - StartTime;
-	while (NextStep < UE_ARRAY_COUNT(Steps) && Elapsed >= Steps[NextStep].Time)
+	while (NextStep < NumSteps && Elapsed >= Steps[NextStep].Time)
 	{
 		Run(Steps[NextStep++], PC, Sim);
 	}
@@ -107,6 +132,12 @@ void USwashCaptureTour::Run(const FStep& Step, APlayerController* PC, ASwashShor
 		const FString File = OutputDir / FString(Step.Name) + TEXT(".png");
 		PC->ConsoleCommand(FString::Printf(TEXT("HighResShot 1920x1080 filename=\"%s\""), *File));
 		UE_LOG(LogTemp, Display, TEXT("SwashCaptureTour: %s"), *File);
+		if (Sim)
+		{
+			const FSwashSprayStats Spray = Sim->GetSprayStats();
+			UE_LOG(LogTemp, Display, TEXT("SwashCaptureTour: SprayCheck particles=%d launches last=%d peak=%d mean=%.1f per frame"),
+				Spray.Particles, Spray.LastLaunches, Spray.PeakLaunches, Spray.MeanLaunches);
+		}
 		break;
 	}
 

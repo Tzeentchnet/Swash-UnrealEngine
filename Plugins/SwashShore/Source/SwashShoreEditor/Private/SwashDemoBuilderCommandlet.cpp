@@ -1,4 +1,6 @@
 #include "SwashDemoBuilderCommandlet.h"
+#include "SwashDemoAssetUtils.h"
+#include "SwashSprayAssets.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Components/DirectionalLightComponent.h"
@@ -48,6 +50,7 @@
 #include "RenderingThread.h"
 #include "ShaderCompiler.h"
 #include "StaticMeshAttributes.h"
+#include "NiagaraSystem.h"
 #include "SwashShoreSimulationActor.h"
 #include "SwashWaterWaves.h"
 #include "TextureResource.h"
@@ -62,49 +65,6 @@
 
 namespace SwashDemoHelpers
 {
-	template <typename T>
-	static T* CreateOrReplaceAsset(const FString& PackagePath, const FString& AssetName)
-	{
-		FString FullPackageName = PackagePath / AssetName;
-		FString PackageFileName = FPackageName::LongPackageNameToFilename(FullPackageName, FPackageName::GetAssetPackageExtension());
-		if (FPaths::FileExists(PackageFileName))
-		{
-			IFileManager::Get().Delete(*PackageFileName, false, true);
-		}
-		UPackage* Package = CreatePackage(*FullPackageName);
-
-		if (UObject* Existing = StaticFindObject(nullptr, Package, *AssetName))
-		{
-			Existing->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
-		}
-
-		T* Asset = NewObject<T>(Package, *AssetName, RF_Public | RF_Standalone | RF_MarkAsRootSet);
-		FAssetRegistryModule::AssetCreated(Asset);
-		Package->MarkPackageDirty();
-		return Asset;
-	}
-
-	static bool SaveAssetPackage(UObject* Asset)
-	{
-		if (!Asset)
-		{
-			return false;
-		}
-		UPackage* Package = Asset->GetOutermost();
-		Package->MarkPackageDirty();
-		FString PackageFileName = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
-		IFileManager::Get().MakeDirectory(*FPaths::GetPath(PackageFileName), true);
-		FSavePackageArgs SaveArgs;
-		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-		SaveArgs.SaveFlags = SAVE_None;
-		const bool bSaved = UPackage::SavePackage(Package, Asset, *PackageFileName, SaveArgs);
-		if (!bSaved)
-		{
-			UE_LOG(LogTemp, Error, TEXT("SwashDemoBuilder: FAILED to save asset %s"), *PackageFileName);
-		}
-		return bSaved;
-	}
-
 	static UTextureRenderTarget2D* CreateSavedRenderTarget(
 		const FString& AssetName,
 		int32 Size,
@@ -1171,7 +1131,8 @@ namespace SwashDemoHelpers
 			// Submerged foreshore + curved shallow sandbar around Xs = -16m that trips swells into natural breaking bores!
 			float OffshoreSlope = Xs * 0.085f;
 			float Sandbar = (0.56f + 0.18f * FMath::Cos(Y * 0.085f)) * FMath::Exp(-FMath::Square((Xs + 17.5f) / 6.5f));
-			float DeepDrop = -1.8f * FMath::SmoothStep(-24.0f, -60.0f, Xs);
+			// FMath::SmoothStep needs A < B: the drop starts 24 m out and is complete at 60 m.
+			float DeepDrop = -1.8f * FMath::SmoothStep(24.0f, 60.0f, -Xs);
 			HeightM = FMath::Max(OffshoreSlope + Sandbar + DeepDrop, -4.8f);
 		}
 
@@ -1313,14 +1274,18 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		GPUQuadTreeCVar->Set(0, ECVF_SetByCode);
 	}
 
+	// -SprayDemo: a rocky reef in the inner surf under bigger swell and a fresh breeze, to show the spray.
+	const bool bSprayDemo = FParse::Param(*Params, TEXT("SprayDemo"));
+	const FString MapName = bSprayDemo ? TEXT("SwashSprayDemo") : TEXT("SwashBeachDemo");
+	const FString MapPackageName = TEXT("/Game/Maps/") + MapName;
+
 	FString OutputDir = FPaths::ProjectSavedDir() / TEXT("SwashDemoCaptures");
 	FParse::Value(*Params, TEXT("-OutputDir="), OutputDir);
 
-	UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: BuildDemo=%d Capture=%d OutputDir=%s"),
-		bBuildDemo ? 1 : 0, bCapture ? 1 : 0, *OutputDir);
+	UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: BuildDemo=%d Capture=%d Map=%s OutputDir=%s"),
+		bBuildDemo ? 1 : 0, bCapture ? 1 : 0, *MapName, *OutputDir);
 
 	UWorld* World = nullptr;
-	const FString MapPackageName = TEXT("/Game/Maps/SwashBeachDemo");
 
 	if (bBuildDemo)
 	{
@@ -1362,13 +1327,17 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		UMaterial* LandscapeMat = SwashDemoHelpers::BuildLandscapeMaterial(MPC, SurfaceRT, FoamRT, SandStateRT);
 		UMaterial* BoulderMat = SwashDemoHelpers::BuildBoulderMaterial(MPC, FoamRT);
 		UStaticMesh* BoulderMesh = SwashDemoHelpers::BuildGraniteBoulderMesh(BoulderMat);
+		// Spray (Phase 2 Step 4): drop optics and torn-water pattern, the sprite material.
+		UTexture2D* DropPhase = SwashSprayAssets::BakeDropPhaseTexture();
+		UTexture2D* SprayVeil = SwashSprayAssets::BakeVeilTexture();
+		UMaterial* SprayMat = SwashSprayAssets::BuildSprayMaterial(MPC, DropPhase, SprayVeil);
 
 		// Wait for material shaders to finish compiling before rendering
 		if (GShaderCompilingManager)
 		{
 			GShaderCompilingManager->FinishAllCompilation();
 		}
-		for (UMaterial* Built : { OceanMat, LandscapeMat, BoulderMat })
+		for (UMaterial* Built : { OceanMat, LandscapeMat, BoulderMat, SprayMat })
 		{
 			const FMaterialResource* Res = Built ? Built->GetMaterialResource(GMaxRHIShaderPlatform) : nullptr;
 			if (!Res)
@@ -1383,6 +1352,9 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 				*Built->GetName(), Res->GetCompileErrors().Num(), Res->GetGameThreadShaderMap() ? 1 : 0);
 		}
 
+		// The spray system, around the simulated square (component space of the simulation actor).
+		UNiagaraSystem* SpraySystem = SwashSprayAssets::BuildSpraySystem(SprayMat, FBox(FVector(-5000.0, -5000.0, -1500.0), FVector(5000.0, 5000.0, 2500.0)));
+
 		// 4. Create World & Save Map
 		FString MapFilePreDelete = FPackageName::LongPackageNameToFilename(MapPackageName, FPackageName::GetMapPackageExtension());
 		if (FPaths::FileExists(MapFilePreDelete))
@@ -1390,7 +1362,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			IFileManager::Get().Delete(*MapFilePreDelete, false, true);
 		}
 		UPackage* MapPackage = CreatePackage(*MapPackageName);
-		World = UWorld::CreateWorld(EWorldType::Editor, false, TEXT("SwashBeachDemo"), MapPackage);
+		World = UWorld::CreateWorld(EWorldType::Editor, false, FName(*MapName), MapPackage);
 		World->AddToRoot();
 
 		// 4A. Create WaterZone & WaterBodyOcean FIRST (deferred so bAffectsLandscape=false before WaterBrush triggers)
@@ -1488,7 +1460,24 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 
 		// 4C. Coastal Granite Boulders (tagged SwashSolid so waves splash & climb their flanks)
 		struct FBoulderPlacement { FVector2D XYCm; FVector Scale; float YawDeg; };
-		const TArray<FBoulderPlacement> Boulders = {
+		const TArray<FBoulderPlacement> SprayReef = {
+			// A broken reef across the inner surf, where the bores from the sandbar run in, and a few rocks on the shore.
+			{ FVector2D(-850.0, -420.0), FVector(3.2, 2.6, 2.6), 20.0f },
+			{ FVector2D(-780.0, 160.0), FVector(2.6, 2.2, 2.3), -40.0f },
+			{ FVector2D(-900.0, 640.0), FVector(2.9, 2.5, 2.4), 75.0f },
+			{ FVector2D(-620.0, -980.0), FVector(2.4, 2.0, 2.1), 110.0f },
+			{ FVector2D(-560.0, 420.0), FVector(1.9, 1.7, 1.8), 5.0f },
+			{ FVector2D(-480.0, -220.0), FVector(2.2, 1.9, 1.9), -70.0f },
+			{ FVector2D(-650.0, 1150.0), FVector(2.7, 2.3, 2.2), 35.0f },
+			{ FVector2D(-300.0, 880.0), FVector(1.6, 1.5, 1.4), 140.0f },
+			{ FVector2D(-260.0, -620.0), FVector(1.7, 1.6, 1.5), -15.0f },
+			{ FVector2D(150.0, -1300.0), FVector(2.4, 2.1, 1.9), 60.0f },
+			// An outer row just inside the sandbar, where the freshly broken bores still carry their rollers.
+			{ FVector2D(-1300.0, -150.0), FVector(3.0, 2.6, 2.7), 50.0f },
+			{ FVector2D(-1250.0, 520.0), FVector(2.6, 2.3, 2.5), -25.0f },
+			{ FVector2D(-1350.0, -820.0), FVector(2.8, 2.4, 2.6), 95.0f },
+		};
+		const TArray<FBoulderPlacement> BeachBoulders = {
 			{ FVector2D(-350.0, -750.0), FVector(2.8, 2.3, 2.2), 18.0f },
 			{ FVector2D(-180.0, -520.0), FVector(1.7, 1.5, 1.4), 65.0f },
 			{ FVector2D(420.0,  680.0), FVector(3.1, 2.6, 2.4), -35.0f },
@@ -1497,6 +1486,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			{ FVector2D(680.0, -1100.0), FVector(2.2, 2.0, 1.8), -80.0f },
 			{ FVector2D(-480.0, 1350.0), FVector(2.9, 2.4, 2.1), 15.0f },
 		};
+		const TArray<FBoulderPlacement>& Boulders = bSprayDemo ? SprayReef : BeachBoulders;
 		for (int32 b = 0; b < Boulders.Num(); ++b)
 		{
 			const FBoulderPlacement& BP = Boulders[b];
@@ -1589,6 +1579,15 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		SwashActor->WindSettings.ChoppyScale = 0.52f;
 		SwashActor->RimMeters = 10.0f;
 		SwashActor->FoamGain = 0.85f;
+		SwashActor->SpraySystem = SpraySystem;
+		if (bSprayDemo)
+		{
+			// Bigger, longer swell breaks harder on the sandbar and drives bores into the reef; the breeze carries mist.
+			SwashActor->SwellSettings.SignificantHeightMeters = 0.85f;
+			SwashActor->SwellSettings.PeriodSeconds = 9.0f;
+			SwashActor->WindSettings.WindSpeed = 7.5f;
+			SwashActor->SprayGain = 4.0f;
+		}
 
 		// Rebuild WaterZone & WaterBodyOcean
 		UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: [1] OceanComp->UpdateAll"));
@@ -1702,6 +1701,12 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			}
 			SwashDemoHelpers::BeginCommandletFrame(World);
 			SwashDemoHelpers::EndCommandletFrame(World);
+			{
+				FlushRenderingCommands();
+				const FSwashSprayStats Spray = SwashActor->GetSprayStats();
+				UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: SprayCheck System=%s Particles=%d Launches last=%d peak=%d mean=%.1f per frame (%d frames read back)"),
+					SwashActor->SpraySystem ? *SwashActor->SpraySystem->GetName() : TEXT("none"), Spray.Particles, Spray.LastLaunches, Spray.PeakLaunches, Spray.MeanLaunches, Spray.Samples);
+			}
 
 			// Read back simulation RT summary to verify compute shaders wrote real water & foam
 			if (SwashActor->SurfaceRT && SwashActor->FoamRT && SwashActor->SandStateRT)

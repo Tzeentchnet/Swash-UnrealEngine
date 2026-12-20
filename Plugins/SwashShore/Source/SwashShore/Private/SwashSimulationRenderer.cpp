@@ -5,6 +5,7 @@
 #include "RHIStaticStates.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
+#include "RHIGPUReadback.h"
 #include "ShaderParameterStruct.h"
 #include "TextureResource.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -356,6 +357,9 @@ public:
 		SHADER_PARAMETER(float, Dx)
 		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, WaterStateTex)
 		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, FoamInTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float>, TerrainHeightTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, SandStateTex)
+		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, SurfaceOutTex)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, FoamRenderOutTex)
 	END_SHADER_PARAMETER_STRUCT()
@@ -366,6 +370,41 @@ public:
 	}
 };
 IMPLEMENT_GLOBAL_SHADER(FSwashComposeSurfaceCS, "/Plugin/SwashShore/Private/SwashSurfFoam.usf", "CS_ComposeSurface", SF_Compute);
+
+// Spray thrown by the surf: rock hits and roller spill, appended to the launch buffer for NS_SwashSpray
+class FSwashSprayEmitCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FSwashSprayEmitCS);
+	SHADER_USE_PARAMETER_STRUCT(FSwashSprayEmitCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(uint32, GridSize)
+		SHADER_PARAMETER(float, Dx)
+		SHADER_PARAMETER(FVector2f, SimOriginMeters)
+		SHADER_PARAMETER(float, FrameDt)
+		SHADER_PARAMETER(float, Gravity)
+		SHADER_PARAMETER(FVector3f, EyeMeters)
+		SHADER_PARAMETER(FVector2f, WindMeters)
+		SHADER_PARAMETER(float, SprayGain)
+		SHADER_PARAMETER(uint32, SprayFrameSeed)
+		SHADER_PARAMETER(uint32, SampleGrid)
+		SHADER_PARAMETER(uint32, LaunchCapacity)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, WaterStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, FlowTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, RollerTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float>, SolidHeightTex)
+		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, LaunchOut)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, LaunchCounter)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FSwashSprayEmitCS, "/Plugin/SwashShore/Private/SwashSpray.usf", "CS_SprayEmit", SF_Compute);
 
 // Sand Wetness & Dynamic Bed Pass
 class FSwashSandUpdateCS : public FGlobalShader
@@ -403,8 +442,15 @@ IMPLEMENT_GLOBAL_SHADER(FSwashSandUpdateCS, "/Plugin/SwashShore/Private/SwashSan
 // Resource Management & RDG Pipeline
 // ---------------------------------------------------------------------------
 
+FSwashSimulationGPUResources::FSwashSimulationGPUResources() = default;
+FSwashSimulationGPUResources::~FSwashSimulationGPUResources() = default;
+
 void FSwashSimulationGPUResources::ReleaseAll()
 {
+	SprayLaunches.SafeRelease();
+	SprayCounter.SafeRelease();
+	SprayReadback.Reset();
+	bSprayReadbackPending = false;
 	WaterState[0].SafeRelease();
 	WaterState[1].SafeRelease();
 	FoamState[0].SafeRelease();
@@ -892,6 +938,95 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Swash.Surf.Foam"), FoamCS, Params, FIntVector(Groups, Groups, 1));
 			}
 
+			// Spray thrown by the surf this frame. The launch buffer persists so NS_SwashSpray can claim the
+			// launches later in the frame; the counter restarts every step, so nothing is spawned twice.
+			{
+				constexpr uint32 SprayFloat4sPerLaunch = 4u;
+				FRDGBufferRef SprayLaunchRDG = nullptr;
+				if (GPUResources->SprayLaunches.IsValid())
+				{
+					SprayLaunchRDG = GraphBuilder.RegisterExternalBuffer(GPUResources->SprayLaunches, TEXT("Swash.SprayLaunches"));
+				}
+				else
+				{
+					SprayLaunchRDG = GraphBuilder.CreateBuffer(
+						FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), SwashSprayLaunchCapacity * SprayFloat4sPerLaunch),
+						TEXT("Swash.SprayLaunches"));
+				}
+				FRDGBufferRef SprayCounterRDG = nullptr;
+				if (GPUResources->SprayCounter.IsValid())
+				{
+					SprayCounterRDG = GraphBuilder.RegisterExternalBuffer(GPUResources->SprayCounter, TEXT("Swash.SprayCounter"));
+				}
+				else
+				{
+					SprayCounterRDG = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 2), TEXT("Swash.SprayCounter"));
+				}
+				FRDGBufferUAVRef SprayCounterUAV = GraphBuilder.CreateUAV(SprayCounterRDG, PF_R32_UINT);
+				AddClearUAVPass(GraphBuilder, SprayCounterUAV, 0u);
+
+				// Counts of a few frames ago, for SimCheck and the spray timeline. A new copy is only queued once the
+				// last one has been read: queuing every frame would move its fence on before it is ever reached.
+				if (!GPUResources->SprayReadback.IsValid())
+				{
+					GPUResources->SprayReadback = MakeUnique<FRHIGPUBufferReadback>(TEXT("Swash.SprayReadback"));
+				}
+				else if (GPUResources->bSprayReadbackPending && GPUResources->SprayReadback->IsReady())
+				{
+					GPUResources->bSprayReadbackPending = false;
+					const uint32* Counts = static_cast<const uint32*>(GPUResources->SprayReadback->Lock(sizeof(uint32)));
+					const uint32 Launched = Counts ? FMath::Min<uint32>(Counts[0], uint32(SwashSprayLaunchCapacity)) : 0u;
+					GPUResources->SprayReadback->Unlock();
+					GPUResources->SprayLastLaunches.store(Launched);
+					GPUResources->SpraySampledLaunches.fetch_add(Launched);
+					GPUResources->SpraySamples.fetch_add(1u);
+					if (Launched > GPUResources->SprayPeakLaunches.load())
+					{
+						GPUResources->SprayPeakLaunches.store(Launched);
+					}
+				}
+
+				if (Input.bSprayEnabled && !bDoReset)
+				{
+					TShaderMapRef<FSwashSprayEmitCS> SprayCS(ShaderMap);
+					auto* Params = GraphBuilder.AllocParameters<FSwashSprayEmitCS::FParameters>();
+					constexpr uint32 SampleGrid = 256u; // upstream GRID
+					Params->GridSize = GridSize;
+					Params->Dx = Dx;
+					Params->SimOriginMeters = Input.SimOriginMeters;
+					Params->FrameDt = Input.FrameDt;
+					Params->Gravity = Input.Gravity;
+					Params->EyeMeters = Input.SprayEyeMeters;
+					Params->WindMeters = Input.SprayWindMeters;
+					Params->SprayGain = Input.SprayGain;
+					Params->SprayFrameSeed = GPUResources->SprayFrame * 7919u;
+					Params->SampleGrid = SampleGrid;
+					Params->LaunchCapacity = uint32(SwashSprayLaunchCapacity);
+					Params->WaterStateTex = GraphBuilder.CreateSRV(WaterRDG[WaterIdx]);
+					Params->FlowTex = GraphBuilder.CreateSRV(FlowRDG);
+					Params->RollerTex = GraphBuilder.CreateSRV(RollerRenderOutRDG);
+					Params->SolidHeightTex = GraphBuilder.CreateSRV(SolidRDG);
+					Params->LinearClampSampler = LinearClamp;
+					Params->LaunchOut = GraphBuilder.CreateUAV(SprayLaunchRDG, PF_A32B32G32R32F);
+					Params->LaunchCounter = SprayCounterUAV;
+					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Swash.Spray.Emit"), SprayCS, Params, FIntVector(SampleGrid / 8, SampleGrid / 8, 1));
+				}
+				else if (!GPUResources->SprayLaunches.IsValid())
+				{
+					// First frame without spray: the buffer is still written once so it can be extracted.
+					AddClearUAVFloatPass(GraphBuilder, GraphBuilder.CreateUAV(SprayLaunchRDG, PF_A32B32G32R32F), 0.0f);
+				}
+				if (!GPUResources->bSprayReadbackPending)
+				{
+					AddEnqueueCopyPass(GraphBuilder, GPUResources->SprayReadback.Get(), SprayCounterRDG, sizeof(uint32));
+					GPUResources->bSprayReadbackPending = true;
+				}
+				++GPUResources->SprayFrame;
+
+				GraphBuilder.QueueBufferExtraction(SprayLaunchRDG, &GPUResources->SprayLaunches);
+				GraphBuilder.QueueBufferExtraction(SprayCounterRDG, &GPUResources->SprayCounter);
+			}
+
 			// Raft velocity from this frame's flow, for the drift of the next one
 			{
 				TShaderMapRef<FSwashRaftCS> RaftCS(ShaderMap);
@@ -948,6 +1083,9 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 				Params->Dx = Dx;
 				Params->WaterStateTex = GraphBuilder.CreateSRV(WaterRDG[WaterIdx]);
 				Params->FoamInTex = GraphBuilder.CreateSRV(FoamRDG[1]);
+				Params->TerrainHeightTex = GraphBuilder.CreateSRV(TerrainRDG);
+				Params->SandStateTex = GraphBuilder.CreateSRV(SandRDG[1]);
+				Params->LinearClampSampler = LinearClamp;
 				Params->SurfaceOutTex = GraphBuilder.CreateUAV(SurfaceOutRDG);
 				Params->FoamRenderOutTex = GraphBuilder.CreateUAV(FoamRenderOutRDG);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Swash.Surf.Compose"), ComposeCS, Params, FIntVector(Groups, Groups, 1));

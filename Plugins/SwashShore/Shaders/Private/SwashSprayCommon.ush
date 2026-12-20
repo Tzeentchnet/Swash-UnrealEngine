@@ -1,0 +1,41 @@
+// Copyright UnrealShore. Adapted from Zicore/swash src/render/spray (MIT).
+// Shared by the spray emitter (SwashSpray.usf) and the Niagara data interface (NiagaraDataInterfaceSwashSpray.ush):
+// particle kinds, the launch record and the drag law. World metres, z up. No resources are declared here.
+
+#pragma once
+
+// Kinds, numbered as upstream common.wgsl (sand, heaps and sheaves are not thrown by the surf).
+#define SWASH_SPRAY_DROP   0   // single water drop
+#define SWASH_SPRAY_STRING 1   // ligament: a stretching string of water that pinches into beads
+#define SWASH_SPRAY_MIST   2   // cloud of droplets too fine to be seen one by one
+#define SWASH_SPRAY_VEIL   4   // scrap of torn, milky water that falls apart into drops
+
+#define SWASH_SPRAY_PI 3.14159265f
+
+// One launch is four float4 in the launch buffer:
+//   [0] position (m), radius (m): drop radius, string thickness, half width of a veil, puff size
+//   [1] velocity (m/s), life (s)
+//   [2] axis of a string or veil (unit), seed 0..1
+//   [3] stretch (string, veil: half length m and its growth m/s; mist: optical depth, 0), kind, air content
+#define SWASH_SPRAY_LAUNCH_FLOAT4S 4
+
+// Rate at which the air takes a ball along, in 1/s: standard drag curve (Schiller and Naumann).
+float SwashSprayDrag(float Speed, float Radius, float Density)
+{
+	float Re = max(2.0f * Radius * Speed / 1.5e-5f, 0.05f);
+	float Cd = max(24.0f / Re * (1.0f + 0.15f * pow(Re, 0.687f)), 0.45f);
+	return 0.375f * Cd * (1.2f / Density) * Speed / max(Radius, 1e-5f);
+}
+
+// Wind near the ground is slower; the profile settles within a few metres (upstream spray_move).
+float2 SwashSprayWindAt(float2 Wind10m, float HeightAboveWater)
+{
+	return Wind10m * clamp(0.35f + 0.22f * log(1.0f + max(HeightAboveWater, 0.0f) * 12.0f), 0.35f, 1.2f);
+}
+
+float SwashSprayHash(float V)
+{
+	float Q = frac(V * 0.1031f);
+	Q *= Q + 33.33f;
+	return frac(Q * (Q + Q));
+}

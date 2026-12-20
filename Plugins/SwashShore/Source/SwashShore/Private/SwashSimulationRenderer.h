@@ -3,8 +3,13 @@
 #include "CoreMinimal.h"
 #include "RenderGraphResources.h"
 #include "SwashSimulationTypes.h"
+#include <atomic>
 
+class FRHIGPUBufferReadback;
 class UTextureRenderTarget2D;
+
+/** Most spray particles one frame of surf can launch (CS_SprayEmit); NS_SwashSpray spawns as many per frame. */
+static constexpr int32 SwashSprayLaunchCapacity = 6144;
 
 struct FSwashSimulationFrameInput
 {
@@ -29,6 +34,13 @@ struct FSwashSimulationFrameInput
 	int32 SubSteps = 6;
 
 	FSwashWindSettings WindSettings;
+
+	// Spray (CS_SprayEmit): the viewer, around whom the surf is sampled finely, wind 10 m up, and the gain.
+	bool bSprayEnabled = false;
+	FVector3f SprayEyeMeters = FVector3f::ZeroVector;
+	FVector2f SprayWindMeters = FVector2f::ZeroVector;
+	float SprayGain = 1.0f;
+
 	TArray<FSwashSwellComponent> SwellComponents;
 	TArray<FSwashWaterImpulse> Impulses;
 	TArray<FSwashSandOp> SandOps;
@@ -70,6 +82,23 @@ public:
 	TRefCountPtr<IPooledRenderTarget> FFTH0;
 	bool bFFTInitialized = false;
 
+	// Spray launched by the surf this frame, read by the Niagara data interface later in the same frame:
+	// SwashSprayLaunchCapacity launches of 4 float4 (SwashSprayCommon.ush), and the counter
+	// [0] launches written, [1] launches claimed by spawned particles.
+	TRefCountPtr<FRDGPooledBuffer> SprayLaunches;
+	TRefCountPtr<FRDGPooledBuffer> SprayCounter;
+	uint32 SprayFrame = 0;
+
+	// Launch counts read back for diagnostics, a few frames late.
+	TUniquePtr<FRHIGPUBufferReadback> SprayReadback;
+	bool bSprayReadbackPending = false;
+	std::atomic<uint32> SprayLastLaunches{ 0 };
+	std::atomic<uint32> SprayPeakLaunches{ 0 };
+	std::atomic<uint64> SpraySampledLaunches{ 0 }; // sum over the frames read back
+	std::atomic<uint32> SpraySamples{ 0 };
+
+	FSwashSimulationGPUResources();
+	~FSwashSimulationGPUResources();
 	void ReleaseAll();
 };
 

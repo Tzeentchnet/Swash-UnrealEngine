@@ -1,0 +1,319 @@
+// Copyright UnrealShore. Adapted from Zicore/swash src/render/spray/sim.wgsl (MIT).
+// Spray thrown by the surf itself: water slammed against stones and the spill of breaking rollers.
+// One sample per cell of a grid that is fine around the viewer and coarse far away; each sample stands for
+// its own area, so the expected amount of spray does not depend on the grid. What it throws is appended to
+// the launch buffer, which the Niagara emitter NS_SwashSpray turns into particles the same frame
+// (NiagaraDataInterfaceSwashSpray). World metres, z up: upstream's (x, y, z) is our (x, z, y).
+
+#include "/Engine/Public/Platform.ush"
+#include "SwashSprayCommon.ush"
+
+uint GridSize;
+float Dx;
+float2 SimOriginMeters;
+float FrameDt;
+float Gravity;
+float3 EyeMeters;
+float2 WindMeters;      // wind 10 m above the ground (m/s)
+float SprayGain;        // upstream surfGain: scales the spray the surf makes on its own
+uint SprayFrameSeed;
+uint SampleGrid;        // upstream GRID = 256
+uint LaunchCapacity;
+
+Texture2D<float4> WaterStateTex;  // x depth, y/z face velocities, w bed (stone top where a stone stands)
+Texture2D<float4> FlowTex;        // xy velocity (m/s), z max(breaking, 0.8 slam), w surface rise (m/s)
+Texture2D<float4> RollerTex;      // xy roller carrier velocity (m/s), z intensity on the face, w strength
+Texture2D<float> SolidHeightTex;  // top of the stones (m), -1000 where there is none
+SamplerState LinearClampSampler;
+
+RWBuffer<float4> LaunchOut;
+RWBuffer<uint> LaunchCounter;     // [0] launches written this frame, [1] launches claimed by Niagara
+
+// --------------------------------------------------------------------------- random numbers (PCG, as upstream)
+static uint GSprayState;
+
+float SprayRand()
+{
+	GSprayState = GSprayState * 747796405u + 2891336453u;
+	uint W = ((GSprayState >> ((GSprayState >> 28u) + 4u)) ^ GSprayState) * 277803737u;
+	return float(((W >> 22u) ^ W) >> 8u) / 16777216.0f;
+}
+
+void SprayStart(uint A, uint B)
+{
+	GSprayState = A * 747796405u + B * 2891336453u + SprayFrameSeed * 277803737u + 1u;
+	SprayRand();
+	SprayRand();
+}
+
+float SpraySigned() { return SprayRand() * 2.0f - 1.0f; }
+float SprayGauss() { return sqrt(-2.0f * log(1.0f - SprayRand())) * cos(2.0f * SWASH_SPRAY_PI * SprayRand()); }
+
+float3 SprayBall()
+{
+	float Z = SpraySigned();
+	float A = SprayRand() * 2.0f * SWASH_SPRAY_PI;
+	float R = sqrt(max(1.0f - Z * Z, 0.0f));
+	return float3(cos(A) * R, sin(A) * R, Z) * pow(SprayRand(), 0.3333f);
+}
+
+// Drop sizes are log-normal around `Mean`.
+float SpraySize(float Mean) { return Mean * clamp(exp(0.55f * SprayGauss() - 0.15f), 0.22f, 3.6f); }
+
+// Number of events in this cell and frame whose expected value is `Rate`.
+uint SprayEvents(float Rate, uint Most) { return min(uint(max(Rate + SprayRand(), 0.0f)), Most); }
+
+// --------------------------------------------------------------------------- the water
+float2 SprayUV(float2 P) { return (P - SimOriginMeters) / (Dx * float(GridSize)) + 0.5f; }
+
+// (level, depth) of the water, upstream surface.xy
+float2 SpraySurface(float2 P)
+{
+	float4 S = WaterStateTex.SampleLevel(LinearClampSampler, SprayUV(P), 0.0f);
+	return float2(S.x + S.w, S.x);
+}
+
+float SprayLevel(float2 P) { return SpraySurface(P).x; }
+
+float SprayTop(float2 P)
+{
+	int2 C = clamp(int2(SprayUV(P) * float(GridSize)), int2(0, 0), int2(GridSize - 1, GridSize - 1));
+	return SolidHeightTex.Load(int3(C, 0));
+}
+
+// --------------------------------------------------------------------------- launches
+void SprayPush(uint Kind, float3 Pos, float3 Vel, float Radius, float Air, float Life, float3 Axis, float2 Stretch)
+{
+	uint Index;
+	InterlockedAdd(LaunchCounter[0], 1u, Index);
+	if (Index < LaunchCapacity)
+	{
+		uint Base = Index * SWASH_SPRAY_LAUNCH_FLOAT4S;
+		LaunchOut[Base + 0u] = float4(Pos, Radius);
+		LaunchOut[Base + 1u] = float4(Vel, Life);
+		LaunchOut[Base + 2u] = float4(Axis, SprayRand());
+		LaunchOut[Base + 3u] = float4(Stretch, float(Kind), saturate(Air));
+	}
+}
+
+void SprayDrop(float3 Pos, float3 Vel, float Radius, float Air, float Life)
+{
+	SprayPush(SWASH_SPRAY_DROP, Pos, Vel, Radius, Air, Life, float3(0.0f, 0.0f, 1.0f), float2(0.0f, 0.0f));
+}
+
+void SprayString(float3 Pos, float3 Vel, float3 Axis, float Half, float Growth, float Radius, float Air, float Life)
+{
+	SprayPush(SWASH_SPRAY_STRING, Pos, Vel, Radius, Air, Life, normalize(Axis + float3(0.0f, 0.0f, 1e-5f)), float2(Half, Growth));
+}
+
+void SprayScrap(float3 Pos, float3 Vel, float3 Axis, float Width, float Half, float Growth, float Air, float Life)
+{
+	SprayPush(SWASH_SPRAY_VEIL, Pos, Vel, Width, Air, Life, normalize(Axis + float3(0.0f, 0.0f, 1e-5f)), float2(Half, Growth));
+}
+
+void SprayMist(float3 Pos, float3 Vel, float Radius, float Life, float Depth)
+{
+	SprayPush(SWASH_SPRAY_MIST, Pos, Vel, Radius, 0.0f, Life, float3(0.0f, 0.0f, 1.0f), float2(Depth, 0.0f));
+}
+
+// Water squeezed out at one spot. The parcels leave together, the fast ones thin, the slow ones
+// broad, so they grow into a pointed tongue that tears and falls back. They share the
+// motion of their base. A stone stands still, a roller carries even the slow parts along.
+void SprayTongue(float3 Foot, float3 Carrier, float3 Vel, float Width, float Air)
+{
+	float Speed = length(Vel);
+	uint Parts = 4u + uint(SprayRand() * 3.0f);
+	for (uint C = 0u; C < Parts; ++C)
+	{
+		float K = (float(C) + SprayRand()) / float(Parts);
+		float3 V = Vel * lerp(0.28f, 1.0f, K) + SprayBall() * 0.05f * Speed;
+		float W = Width * lerp(1.0f, 0.30f, pow(K, 0.8f)) * lerp(0.8f, 1.2f, SprayRand());
+		float3 At = Foot + SprayBall() * float3(0.8f, 0.8f, 0.1f) * Width * (1.0f - K);
+		SprayScrap(At, Carrier + V, V, W, W * lerp(1.1f, 1.8f, SprayRand()), 0.13f * Speed, Air,
+			0.13f + 0.14f * length(V) * lerp(0.7f, 1.15f, SprayRand()));
+	}
+}
+
+// Strands and drops that fly further than the body of water they come from.
+void SprayFlicks(float3 Foot, float3 Vel, uint Number, float Size, float Wide)
+{
+	float Speed = length(Vel);
+	for (uint C = 0u; C < Number; ++C)
+	{
+		float3 V = Vel * lerp(0.75f, 1.3f, SprayRand()) + SprayBall() * Wide * Speed;
+		float R = SpraySize(Size);
+		float3 At = Foot + SprayBall() * 0.02f + V * SprayRand() * FrameDt;
+		if (SprayRand() < 0.4f)
+		{
+			float Half = R * lerp(4.0f, 12.0f, SprayRand());
+			SprayString(At, V, V, Half, Half * 6.0f, R * 0.9f, 0.35f, 3.0f);
+		}
+		else
+		{
+			SprayDrop(At, V, R, lerp(0.10f, 0.6f, SprayRand()), 3.0f);
+		}
+	}
+}
+
+[numthreads(8, 8, 1)]
+void CS_SprayEmit(uint3 Id : SV_DispatchThreadID)
+{
+	if (Id.x >= SampleGrid || Id.y >= SampleGrid)
+	{
+		return;
+	}
+	SprayStart(Id.x * 4096u + Id.y, 13u);
+	float N = float(SampleGrid);
+	float2 U = (float2(Id.xy) + float2(SprayRand(), SprayRand())) / N * 2.0f - 1.0f;
+	float2 AU = abs(U);
+	float2 XY = EyeMeters.xy + sign(U) * (5.0f * AU + 43.0f * AU * AU * AU);
+	float2 UV = SprayUV(XY);
+	if (any(UV < 0.02f) || any(UV > 0.98f))
+	{
+		return;
+	}
+	float4 F = FlowTex.SampleLevel(LinearClampSampler, UV, 0.0f);
+	float4 Roller = RollerTex.SampleLevel(LinearClampSampler, UV, 0.0f);
+	// Upstream slope.zw: overturn intensity on the face, and the roller's speed where it has strength.
+	float2 Roll = float2(Roller.z, (Roller.w > 0.005f) ? length(Roller.xy) : 0.0f);
+	float Speed = length(F.xy);
+	// Calm water ends here: no breaking, no strong current.
+	if (F.z < 0.05f && Speed < 0.5f && Roll.x < 0.01f)
+	{
+		return;
+	}
+	float2 S = SpraySurface(XY);
+	if (S.y < 0.006f)
+	{
+		return;
+	}
+	float Area = (5.0f + 129.0f * AU.x * AU.x) * (5.0f + 129.0f * AU.y * AU.y) * 4.0f / (N * N);
+	float2 Dir = F.xy / max(Speed, 1e-3f);
+	float3 Base = float3(XY, S.x);
+	float Dist = distance(EyeMeters, Base);
+	// Far away fewer, larger pieces do.
+	float Budget = SprayGain * Area * FrameDt / (1.0f + Dist * Dist / 200.0f);
+	float Coarse = 1.0f + 0.05f * Dist;
+	// A thin sheet of water cannot feed much.
+	float Feed = smoothstep(0.006f, 0.07f, S.y);
+
+	// Is there a stone next to this water, and how far does it stand out of it?
+	float2 Push = float2(0.0f, 0.0f);
+	float Rise = 0.0f;
+	[unroll]
+	for (int I = 0; I < 8; ++I)
+	{
+		float A = float(I) * 0.7853982f;
+		float2 O = float2(cos(A), sin(A));
+		float Top = SprayTop(XY + O * 0.12f) - S.x;
+		if (Top > 0.03f)
+		{
+			Push += O;
+			Rise = max(Rise, Top);
+		}
+	}
+	if (dot(Push, Push) > 0.25f)
+	{
+		float2 Wall = normalize(Push);
+		float2 Side = float2(-Wall.y, Wall.x);
+		// The size of the obstacle decides what the water can do with it: over a pebble it simply runs
+		// on and around, a rock stops it and throws it up its face. Height out of the water a little
+		// further in, and width across the flow in steps of 10 cm on both sides.
+		Rise = max(Rise, max(SprayTop(XY + Wall * 0.24f), SprayTop(XY + Wall * 0.40f)) - S.x);
+		float Across = 0.0f;
+		[unroll]
+		for (int J = 1; J <= 3; ++J)
+		{
+			float2 D = Side * (0.1f * float(J));
+			Across += (max(SprayTop(XY + Wall * 0.12f + D), SprayTop(XY + Wall * 0.24f + D)) > S.x + 0.03f) ? 1.0f : 0.0f;
+			Across += (max(SprayTop(XY + Wall * 0.12f - D), SprayTop(XY + Wall * 0.24f - D)) > S.x + 0.03f) ? 1.0f : 0.0f;
+		}
+		float Face = smoothstep(0.03f, 0.30f, Rise) * smoothstep(0.08f, 0.45f, 0.06f + 0.1f * Across);
+		// Highest the thrown water gets: a few centimetres over a pebble, up to three times its height at a rock.
+		float Reach = 0.03f + lerp(1.2f, 3.0f, Face) * Rise;
+		float Cap = sqrt(2.0f * Gravity * Reach);
+		// Right at the stone the water has already stopped; what counts is how fast it arrives.
+		float4 Ahead = FlowTex.SampleLevel(LinearClampSampler, SprayUV(XY - Wall * 0.26f), 0.0f);
+		float Into = max(max(dot(F.xy, Wall), dot(Ahead.xy, Wall)), 0.0f);
+		float Surge = clamp(max(F.z, Ahead.z) + 0.6f * saturate(F.w), 0.0f, 1.3f);
+		float Hit = smoothstep(0.35f, 1.5f, Into) * (0.06f + Surge) * Feed * lerp(0.35f, 1.0f, Face);
+		if (Hit > 0.004f)
+		{
+			for (uint C = SprayEvents(Budget * 1150.0f * Hit, 3u); C > 0u; --C)
+			{
+				// Many small tongues, a few that reach twice as high.
+				float Tall = pow(SprayRand(), 2.2f);
+				float Up = min(Into * lerp(0.75f, 2.2f, Tall) + 0.2f, Cap * lerp(0.7f, 1.0f, Tall));
+				float2 Flat = -Wall * Into * lerp(-0.05f, 0.30f, SprayRand()) + Side * SprayGauss() * 0.22f * Up;
+				float3 Vel = float3(Flat, Up);
+				// Small stones give flicks only, no sheet of water.
+				if (SprayRand() < smoothstep(0.0f, 0.3f, Face))
+				{
+					float Width = lerp(0.026f, 0.070f, SprayRand()) * (0.5f + 0.4f * Into) * Coarse * lerp(0.5f, 1.0f, Face);
+					SprayTongue(Base, float3(0.0f, 0.0f, 0.0f), Vel, Width, 0.8f);
+				}
+				SprayFlicks(Base, Vel * lerp(0.9f, 1.15f, Face), uint(SprayRand() * lerp(3.0f, 12.0f, Tall) * lerp(0.3f, 1.0f, Face)), 0.0021f * sqrt(Coarse), 0.16f);
+			}
+			if (SprayRand() < Budget * 90.0f * Hit * max(Into - 1.5f, 0.0f) * Face)
+			{
+				SprayMist(Base + float3(0.0f, 0.0f, 0.08f), float3(-Wall * 0.2f, 0.9f) * Into,
+					lerp(0.06f, 0.16f, SprayRand()) * Coarse, lerp(0.6f, 1.5f, SprayRand()), 0.05f + 0.05f * Into);
+			}
+		}
+		// Along the flanks the stream is squeezed past the stone and curls up into low wings.
+		float Past = abs(dot(F.xy, Side));
+		float Graze = smoothstep(0.7f, 1.9f, Past) * Feed * 0.6f * lerp(0.15f, 1.0f, Face);
+		for (uint C = SprayEvents(Budget * 900.0f * Graze, 2u); C > 0u; --C)
+		{
+			float Up = min(Past * lerp(0.22f, 0.85f, pow(SprayRand(), 1.8f)), 0.8f * Cap);
+			float2 Flat = Dir * Past * lerp(0.55f, 1.0f, SprayRand()) - Wall * Past * lerp(0.0f, 0.35f, SprayRand());
+			float3 Vel = float3(Flat, Up);
+			if (SprayRand() < smoothstep(0.0f, 0.3f, Face))
+			{
+				SprayTongue(Base, float3(0.0f, 0.0f, 0.0f), Vel, lerp(0.012f, 0.034f, SprayRand()) * (0.6f + 0.35f * Past) * Coarse * lerp(0.5f, 1.0f, Face), 0.85f);
+			}
+			SprayFlicks(Base, Vel, uint(SprayRand() * lerp(1.5f, 3.0f, Face)), 0.0017f * sqrt(Coarse), 0.14f);
+		}
+		return;
+	}
+
+	// The turning surface spills in the direction the whole bore is travelling.
+	// A local peak has no slope at its top and opposite slopes on its flanks.
+	// Launching down those slopes would tear the tongue apart sideways.
+	if (Roll.x < 0.01f)
+	{
+		return;
+	}
+	float2 Motion = Roller.xy;
+	float2 Run = Motion / max(length(Motion), 0.001f);
+	float Jump = clamp(SprayLevel(XY - Run * 0.24f) - SprayLevel(XY + Run * 0.24f), 0.0f, 1.2f);
+	float Drive = sqrt(Gravity * Jump);
+	float Front = Roll.y;
+	float3 Carrier = float3(Run * Front, 0.0f);
+	float Power = Roll.x * smoothstep(0.08f, 0.85f, Roll.x) * smoothstep(0.035f, 0.22f, Jump) * Feed;
+	if (Power < 0.003f)
+	{
+		return;
+	}
+	// The tongues peel off the top of the foam, a centimetre or so above
+	// the water. Their bases narrow as the jump runs out on the sand.
+	float3 Lip = Base + float3(0.0f, 0.0f, 0.014f * min(Roll.x, 1.0f));
+	float Width = min(0.055f, 0.2f * Jump) * Coarse;
+	for (uint C = SprayEvents(Budget * 650.0f * Power, 4u); C > 0u; --C)
+	{
+		float Turn = SprayGauss() * 0.4f;
+		float2 D = float2(Run.x * cos(Turn) - Run.y * sin(Turn), Run.x * sin(Turn) + Run.y * cos(Turn));
+		// Most of the water falls over the foot in short, low arcs. Only
+		// occasional tips are thrown up high enough to clear the crest.
+		float Up = Drive * lerp(0.20f, 1.05f, pow(SprayRand(), 2.5f)) + 0.10f;
+		float3 Kick = float3(D * Drive * lerp(0.25f, 0.75f, SprayRand()), Up);
+		SprayTongue(Lip, Carrier, Kick, Width * lerp(0.4f, 1.2f, SprayRand()), 0.9f);
+		SprayFlicks(Lip, Carrier + Kick * 1.1f, uint(SprayRand() * 4.0f), 0.0019f * sqrt(Coarse), 0.18f);
+	}
+	float Gust = length(WindMeters);
+	if (SprayRand() < SprayGain * 10.0f * Power * smoothstep(0.12f, 0.5f, Jump) * (0.4f + 0.3f * max(Gust - 3.0f, 0.0f)) * Area * FrameDt)
+	{
+		SprayMist(Base + float3(0.0f, 0.0f, 0.08f), float3(Run * Front * 0.8f, 0.4f),
+			lerp(0.10f, 0.28f, SprayRand()), lerp(0.6f, 1.8f, SprayRand()), 0.04f + 0.006f * Gust);
+	}
+}

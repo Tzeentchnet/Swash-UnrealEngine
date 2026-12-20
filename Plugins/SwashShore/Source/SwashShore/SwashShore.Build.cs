@@ -16,7 +16,15 @@ public class SwashShore : ModuleRules
 			"Renderer",
 			"Projects",
 			"Water",
-			"Landscape"
+			"Landscape",
+			"Niagara"
+		});
+
+		PrivateDependencyModuleNames.AddRange(new string[]
+		{
+			"NiagaraCore",
+			"NiagaraShader",
+			"VectorVM"
 		});
 	}
 }

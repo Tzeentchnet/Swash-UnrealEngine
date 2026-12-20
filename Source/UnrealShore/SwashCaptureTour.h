@@ -11,6 +11,7 @@ class ASwashShoreSimulationActor;
  * Opt-in screenshot tour of the demo, used for the README pictures. Only created when the game runs
  * with -SwashCaptureTour: holds a fixed camera at each of the five demo views in turn, saves an
  * engine screenshot of the rendered scene (HighResShot, 1920x1080), then quits.
+ * On SwashSprayDemo it takes series of shots of the reef instead.
  * -SwashCaptureTourDir=<folder> picks the output folder (default Saved/SwashCaptureTour).
  */
 UCLASS()

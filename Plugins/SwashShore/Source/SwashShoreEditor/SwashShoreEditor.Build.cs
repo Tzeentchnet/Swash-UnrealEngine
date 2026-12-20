@@ -29,7 +29,11 @@ public class SwashShoreEditor : ModuleRules
 			"LandscapeEditor",
 			"Foliage",
 			"StaticMeshDescription",
-			"MeshDescription"
+			"MeshDescription",
+			"Niagara",
+			"NiagaraCore",
+			"NiagaraEditor",
+			"NiagaraShader"
 		});
 	}
 }

@@ -921,7 +921,11 @@ void CS_ComposeSurface(uint3 Gid : SV_DispatchThreadID)
 	// Push dry cells cleanly below lowest neighbor bed so concave Landscape trenches never poke dry water triangles up
 	float shoreBlend = smoothstep(0.001f, 0.012f, hC);
 	float minBed = min(C.w, min(min(E.w, W.w), min(S.w, N.w)));
-	float dryDropZ = (minBed - 0.05f) * 100.0f;
+	// A dry cell on a boulder drops to the sand under it, inside the rock: otherwise the surface drapes a water skin over every stone.
+	float2 uvC = (float2(i) + 0.5f) / float(GridSize);
+	float sandGround = TerrainHeightTex.SampleLevel(LinearClampSampler, uvC, 0.0f) + SandStateTex.SampleLevel(LinearClampSampler, uvC, 0.0f).w;
+	float dryBed = (C.w > sandGround + 0.01f) ? min(minBed, sandGround) : minBed;
+	float dryDropZ = (dryBed - 0.05f) * 100.0f;
 	float outWaterZ_cm = lerp(dryDropZ, smoothZ * 100.0f, shoreBlend);
 
 	SurfaceOutTex[i] = float4(outWaterZ_cm, hC, normal.x, normal.y);

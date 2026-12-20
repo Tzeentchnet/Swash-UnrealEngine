@@ -11,9 +11,42 @@ class AWaterBodyOcean;
 class UMaterialInterface;
 class UMaterialInstanceDynamic;
 class UMaterialParameterCollection;
+class UNiagaraComponent;
+class UNiagaraSystem;
 class USwashWaterWaves;
 class UTextureRenderTarget2D;
 class FSwashSimulationGPUResources;
+
+/** Spray launched by the surf, read back from the GPU a few frames late (diagnostics). */
+USTRUCT(BlueprintType)
+struct SWASHSHORE_API FSwashSprayStats
+{
+	GENERATED_BODY()
+
+	/** Launches in the last frame read back. */
+	UPROPERTY(BlueprintReadOnly, Category = "Swash|Spray")
+	int32 LastLaunches = 0;
+
+	/** Most launches in one frame since the simulation started. */
+	UPROPERTY(BlueprintReadOnly, Category = "Swash|Spray")
+	int32 PeakLaunches = 0;
+
+	/** Mean launches per frame over the frames read back. */
+	UPROPERTY(BlueprintReadOnly, Category = "Swash|Spray")
+	float MeanLaunches = 0.0f;
+
+	/** Frames read back so far. */
+	UPROPERTY(BlueprintReadOnly, Category = "Swash|Spray")
+	int32 Samples = 0;
+
+	/**
+	 * Niagara's particle count for SpraySystem. For a GPU emitter this is the last GPU readback plus the spawns
+	 * since, so it includes the per-frame spawn budget whether or not a spawn found a launch: it shows that the
+	 * system runs, not how much spray is flying.
+	 */
+	UPROPERTY(BlueprintReadOnly, Category = "Swash|Spray")
+	int32 Particles = 0;
+};
 
 /**
  * Main simulation controller adapting Zicore/swash + Tessendorf FFT to Unreal Engine 5.8 Water & Landscape.
@@ -63,6 +96,18 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|Foam", meta = (ClampMin = "1.0", ClampMax = "15.0"))
 	float FoamLife = 6.0f;
+
+	/** Spray thrown by the surf (rock hits, roller spill), drawn by SpraySystem. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|Spray")
+	bool bSpray = true;
+
+	/** Scales the spray the surf makes on its own (upstream surfGain); 0 throws none. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|Spray", meta = (ClampMin = "0.0", ClampMax = "4.0"))
+	float SprayGain = 1.0f;
+
+	/** Niagara system that draws the spray (NS_SwashSpray); its Swash Spray data interface reads this simulation. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|Spray")
+	TObjectPtr<UNiagaraSystem> SpraySystem = nullptr;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|Scene")
 	TObjectPtr<ALandscapeProxy> TargetLandscape = nullptr;
@@ -136,6 +181,16 @@ public:
 	/** Updates MPC_SwashShore and any bound material instances (including TargetOcean's MID). */
 	void PushMaterialParameters();
 
+	/** Spray launched by the surf, read back from the GPU a few frames late. */
+	UFUNCTION(BlueprintCallable, Category = "Swash|Spray")
+	FSwashSprayStats GetSprayStats() const;
+
+	/** The render-thread state of this simulation, for the spray data interface. */
+	TSharedPtr<FSwashSimulationGPUResources, ESPMode::ThreadSafe> GetGPUResources() const { return GPUResources; }
+
+	/** The Niagara component drawing SpraySystem, created on the first step. */
+	UNiagaraComponent* GetSprayComponent() const { return SprayComponent; }
+
 	//~ Begin AActor Interface
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
@@ -149,6 +204,11 @@ public:
 private:
 	void AutoDiscoverSceneActors();
 	void SyncOceanWaves();
+	void EnsureSprayComponent();
+	FVector GetViewerLocation() const;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UNiagaraComponent> SprayComponent = nullptr;
 
 	TSharedPtr<FSwashSimulationGPUResources, ESPMode::ThreadSafe> GPUResources;
 	UPROPERTY(Transient)

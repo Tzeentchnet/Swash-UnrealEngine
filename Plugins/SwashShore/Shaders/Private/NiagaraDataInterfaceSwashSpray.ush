@@ -1,0 +1,209 @@
+// Copyright UnrealShore. Adapted from Zicore/swash src/render/spray/sim.wgsl spray_move and drops.wgsl (MIT).
+// Template for UNiagaraDataInterfaceSwashSpray; {ParameterName} is replaced per data interface.
+// Launch: a spawned particle claims one launch of this frame's CS_SprayEmit, or dies.
+// Move: flight with drag and wind, landing on water, sand or stone, and what the sprite needs to draw it.
+// Niagara works in centimetres relative to the system's large-world tile; the spray in world metres, z up.
+
+#include "/Plugin/SwashShore/Private/SwashSprayCommon.ush"
+
+Buffer<float4>		{ParameterName}_Launches;
+RWBuffer<uint>		{ParameterName}_Counter;
+Texture2D<float4>	{ParameterName}_WaterState;
+Texture2D<float>	{ParameterName}_Terrain;
+Texture2D<float4>	{ParameterName}_SandState;
+Texture2D<float>	{ParameterName}_Solids;
+SamplerState		{ParameterName}_Sampler;
+float4				{ParameterName}_Domain;      // sim origin x, y (m), extent (m), cells per side
+float4				{ParameterName}_Wind;        // wind 10 m above the ground x, y (m/s), shutter (s), active
+float3				{ParameterName}_TileOffset;  // world cm = Niagara position + this
+uint				{ParameterName}_Capacity;
+
+float2 SwashSprayUV_{ParameterName}(float2 P)
+{
+	return (P - {ParameterName}_Domain.xy) / {ParameterName}_Domain.z + 0.5f;
+}
+
+void Launch_{ParameterName}(out bool OutValid, out float3 OutPosition, out float3 OutVelocity, out float OutLifetime, out int OutKind,
+	out float OutRadius, out float OutAir, out float OutSeed, out float3 OutAxis, out float2 OutStretch)
+{
+	uint Count = min({ParameterName}_Counter[0], {ParameterName}_Capacity);
+	uint Index = 0u;
+	if ({ParameterName}_Wind.w > 0.5f)
+	{
+		InterlockedAdd({ParameterName}_Counter[1], 1u, Index);
+	}
+	OutValid = {ParameterName}_Wind.w > 0.5f && Index < Count;
+	Index = OutValid ? Index : 0u;
+	uint Base = Index * SWASH_SPRAY_LAUNCH_FLOAT4S;
+	float4 A = {ParameterName}_Launches[Base + 0u];
+	float4 B = {ParameterName}_Launches[Base + 1u];
+	float4 C = {ParameterName}_Launches[Base + 2u];
+	float4 D = {ParameterName}_Launches[Base + 3u];
+	OutPosition = A.xyz * 100.0f - {ParameterName}_TileOffset;
+	OutRadius = A.w;
+	OutVelocity = B.xyz * 100.0f;
+	// A spawn that found no launch gets a negative lifetime, so Move cannot keep it alive either.
+	OutLifetime = OutValid ? B.w : -1.0f;
+	OutAxis = C.xyz;
+	OutSeed = C.w;
+	OutStretch = D.xy;
+	OutKind = int(D.z + 0.5f);
+	OutAir = D.w;
+}
+
+// Flight of one particle for DeltaTime and what the sprite renderer and M_SwashSpray need:
+// size (cm, width across and length along the alignment), alignment, colour (alpha = opacity),
+// dynamic parameters 0 = (kind, air, seed, age / life), 1 = (radius m, tear, beads / stretch / optical depth, length / width).
+void Move_{ParameterName}(in float3 InPosition, in float3 InVelocity, in float InAge, in float InLifetime, in int InKind,
+	in float InRadius, in float InAir, in float InSeed, in float3 InAxis, in float2 InStretch, in float DeltaTime,
+	out bool OutAlive, out float3 OutPosition, out float3 OutVelocity, out float OutAge, out float OutRadius,
+	out float2 OutSpriteSize, out float3 OutAlignment, out float4 OutColor, out float4 OutDynamic0, out float4 OutDynamic1)
+{
+	float Dt = clamp(DeltaTime, 0.0f, 0.05f);
+	float3 P = (InPosition + {ParameterName}_TileOffset) * 0.01f;
+	float3 V = InVelocity * 0.01f;
+	float Radius = InRadius;
+	float Age = InAge + Dt;
+	int Kind = InKind;
+	bool Alive = InLifetime > 0.0f && Age <= InLifetime;
+	float Extent = {ParameterName}_Domain.z;
+	float Cells = {ParameterName}_Domain.w;
+
+	float4 Here = {ParameterName}_WaterState.SampleLevel({ParameterName}_Sampler, SwashSprayUV_{ParameterName}(P.xy), 0.0f);
+	float2 Wind = SwashSprayWindAt({ParameterName}_Wind.xy, P.z - (Here.x + Here.w));
+	float3 Air = float3(Wind, 0.0f);
+	float Rel = length(V - Air);
+	float3 Before = P;
+	if (Kind == SWASH_SPRAY_MIST)
+	{
+		// Droplets of some 80 micrometres: they fall at 0.2 m/s and follow every breath.
+		V += (Air - V) * (1.0f - exp(-14.0f * Dt)) * 0.55f;
+		V.z += (-0.22f - V.z) * (1.0f - exp(-5.0f * Dt));
+		Radius += (0.10f + 0.10f * Rel) * Dt;
+	}
+	else if (Kind == SWASH_SPRAY_VEIL)
+	{
+		// Torn water meets far more air than a ball of the same weight.
+		float K = 0.9f + 0.35f * Rel;
+		V = (V + float3(K * Air.xy, -9.81f) * Dt) / (1.0f + K * Dt);
+		Radius += 0.05f * Rel * Dt;
+	}
+	else
+	{
+		float K = SwashSprayDrag(Rel, Radius, 1025.0f);
+		V = (V + float3(K * Air.xy, -9.81f) * Dt) / (1.0f + K * Dt);
+	}
+	P += V * Dt;
+
+	float2 UV = SwashSprayUV_{ParameterName}(P.xy);
+	if (all(UV >= 0.0f) && all(UV <= 1.0f) && Alive)
+	{
+		float4 Water = {ParameterName}_WaterState.SampleLevel({ParameterName}_Sampler, UV, 0.0f);
+		float Sand = {ParameterName}_Terrain.SampleLevel({ParameterName}_Sampler, UV, 0.0f)
+			+ {ParameterName}_SandState.SampleLevel({ParameterName}_Sampler, UV, 0.0f).w;
+		float Level = Water.x + Water.w;
+		bool Wet = Water.x > 0.003f;
+		float FloorZ = Wet ? max(Level, Sand) : Sand;
+		int2 Cell = clamp(int2(UV * Cells), int2(0, 0), int2(Cells - 1.0f, Cells - 1.0f));
+		float Rock = {ParameterName}_Solids.Load(int3(Cell, 0));
+		float Dice = SwashSprayHash(InSeed * 7919.0f + Age * 613.0f);
+
+		if (P.z < Rock - 0.01f && Rock > FloorZ + 0.02f)
+		{
+			if (Kind == SWASH_SPRAY_VEIL)
+			{
+				V *= 0.8f;
+				Age += Dt;
+			}
+			else if (Kind != SWASH_SPRAY_MIST)
+			{
+				// Off a stone: most of it sticks, the rest is thrown back with little energy.
+				float RockE = {ParameterName}_Solids.Load(int3(min(Cell + int2(1, 0), int2(Cells - 1.0f, Cells - 1.0f)), 0));
+				float RockW = {ParameterName}_Solids.Load(int3(max(Cell - int2(1, 0), int2(0, 0)), 0));
+				float RockN = {ParameterName}_Solids.Load(int3(min(Cell + int2(0, 1), int2(Cells - 1.0f, Cells - 1.0f)), 0));
+				float RockS = {ParameterName}_Solids.Load(int3(max(Cell - int2(0, 1), int2(0, 0)), 0));
+				float2 G = float2(RockE - RockW, RockN - RockS) * Cells / (2.0f * Extent);
+				float3 Normal = normalize(float3(-clamp(G.x, -6.0f, 6.0f), -clamp(G.y, -6.0f, 6.0f), 1.0f));
+				float Into = dot(V, Normal);
+				if (Into < 0.0f)
+				{
+					Alive = Dice >= 0.55f;
+					V -= Normal * Into * 1.25f;
+					V *= 0.6f;
+					Radius *= 0.7f;
+				}
+				P = Before + V * Dt;
+			}
+		}
+		else if (Kind == SWASH_SPRAY_MIST)
+		{
+			P.z = max(P.z, FloorZ + 0.3f * Radius);
+		}
+		else if (Kind == SWASH_SPRAY_VEIL)
+		{
+			// Falls back into the water and is gone.
+			Alive = !(V.z < 0.0f && P.z < FloorZ - 0.3f * Radius);
+		}
+		else
+		{
+			// Lands, or is swallowed by a wave from below.
+			Alive = !(V.z < 0.0f && P.z < FloorZ) && P.z >= FloorZ - 0.12f;
+		}
+	}
+
+	// ---- what the sprite needs (upstream spray_drop_vs, in world units instead of pixels)
+	float Shutter = {ParameterName}_Wind.z;
+	float Speed = length(V);
+	float Streak = Speed * Shutter;
+	float3 Along = (Speed > 1e-3f) ? V / Speed : float3(0.0f, 0.0f, 1.0f);
+	float Width = 2.0f * Radius;
+	float Length = 2.0f * Radius + Streak;
+	float Opacity = 1.0f;
+	float Tear = 0.0f;
+	float Shape = 0.0f;
+	if (Kind == SWASH_SPRAY_STRING)
+	{
+		float Half = min(InStretch.x + InStretch.y * Age, 3.0f * InStretch.x);
+		// Surface tension needs longer to cut a thick thread (Rayleigh and Plateau).
+		float Cut = min(2.4f * sqrt(InRadius * InRadius * InRadius * 1.4e4f) * (0.6f + 0.8f * InSeed), 0.09f);
+		Tear = smoothstep(0.3f, 1.0f, Age / max(Cut, 1e-3f));
+		// Until then it only gets thinner while it stretches.
+		float Thick = Radius * lerp(sqrt(InStretch.x / max(Half, 1e-4f)), 1.35f, Tear);
+		Along = InAxis;
+		Width = 2.0f * Thick;
+		Length = 2.0f * Half + abs(dot(V, InAxis)) * Shutter + Width;
+		// Beads it pinches into once torn.
+		Shape = clamp(round(InStretch.x / max(InRadius, 1e-4f) * 0.36f + InSeed * 2.0f - 0.5f), 2.0f, 6.0f);
+	}
+	else if (Kind == SWASH_SPRAY_VEIL)
+	{
+		Along = InAxis;
+		float Half = InStretch.x + InStretch.y * Age;
+		// Seen end on it is still as long as it is wide.
+		Length = max(2.0f * Half + abs(dot(V, InAxis)) * Shutter, Width);
+		Tear = Age / max(InLifetime, 1e-3f);
+		Shape = clamp(Half / max(Radius, 1e-4f), 1.0f, 3.0f);
+		// A torn sheet emerges from the water over several frames and rejoins it on landing.
+		float LevelHere = Here.x + Here.w;
+		Opacity *= smoothstep(0.0f, 0.045f, Age) * smoothstep(-0.3f, 0.8f, (P.z - LevelHere) / max(Radius, 1e-4f));
+	}
+	else if (Kind == SWASH_SPRAY_MIST)
+	{
+		// Spreading thins the cloud; it fades in and out.
+		Opacity *= smoothstep(0.0f, 0.12f, Age) * smoothstep(InLifetime, InLifetime * 0.45f, Age);
+		Length = Width;
+		Along = float3(0.0f, 0.0f, 1.0f);
+		Shape = InStretch.x;
+	}
+
+	OutAlive = Alive;
+	OutPosition = P * 100.0f - {ParameterName}_TileOffset;
+	OutVelocity = V * 100.0f;
+	OutAge = Age;
+	OutRadius = Radius;
+	OutSpriteSize = float2(Width, Length) * 100.0f;
+	OutAlignment = Along;
+	OutColor = float4(1.0f, 1.0f, 1.0f, Opacity);
+	OutDynamic0 = float4(float(Kind), InAir, InSeed, Age / max(InLifetime, 1e-3f));
+	OutDynamic1 = float4(Radius, Tear, Shape, Length / max(Width, 1e-5f));
+}
