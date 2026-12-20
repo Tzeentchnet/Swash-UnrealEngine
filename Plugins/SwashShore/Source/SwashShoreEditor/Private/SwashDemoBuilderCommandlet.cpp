@@ -16,6 +16,7 @@
 #include "Engine/SkyLight.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
+#include "Engine/Texture2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -33,6 +34,7 @@
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
+#include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
 #include "Materials/MaterialExpressionVertexNormalWS.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
@@ -124,6 +126,38 @@ namespace SwashDemoHelpers
 		return RT;
 	}
 
+	/**
+	 * Default for the foam look-up texture parameters of M_SwashOcean: a 4x4 linear RGBA16F of zeros.
+	 * The real textures are baked at run time (USwashFoamTextureSubsystem) and bound by the simulation actor.
+	 */
+	static UTexture2D* CreateFoamPlaceholderTexture()
+	{
+		TArray<FFloat16Color> Pixels;
+		Pixels.Init(FFloat16Color(FLinearColor::Transparent), 16);
+		UTexture2D* Tex = CreateOrReplaceAsset<UTexture2D>(TEXT("/Game/Swash"), TEXT("T_SwashFoamPlaceholder"));
+		Tex->PreEditChange(nullptr);
+		Tex->Source.Init(4, 4, 1, 1, TSF_RGBA16F, reinterpret_cast<const uint8*>(Pixels.GetData()));
+		Tex->SRGB = false;
+		Tex->CompressionSettings = TC_HDR;
+		Tex->MipGenSettings = TMGS_NoMipmaps;
+		Tex->PostEditChange();
+		SaveAssetPackage(Tex);
+		return Tex;
+	}
+
+	/** A texture object parameter bound at run time, for Custom nodes that sample it themselves. */
+	static UMaterialExpressionTextureObjectParameter* AddTextureParamObject(UMaterial* Mat, const FName& ParamName, UTexture* Default, int32 PosX, int32 PosY)
+	{
+		auto* Node = NewObject<UMaterialExpressionTextureObjectParameter>(Mat);
+		Node->ParameterName = ParamName;
+		Node->Texture = Default;
+		Node->SamplerType = SAMPLERTYPE_LinearColor;
+		Node->MaterialExpressionEditorX = PosX;
+		Node->MaterialExpressionEditorY = PosY;
+		Mat->GetExpressionCollection().AddExpression(Node);
+		return Node;
+	}
+
 	static UMaterialExpressionTextureSampleParameter2D* AddRTParamSample(
 		UMaterial* Mat,
 		const FName& ParamName,
@@ -184,8 +218,11 @@ namespace SwashDemoHelpers
 			In.InputName = Pair.Key;
 			if (Pair.Value)
 			{
-				// UMaterialExpressionTextureSample outputs: 0=RGB (float3), 5=RGBA (float4)
-				const int32 OutPin = Pair.Value->IsA<UMaterialExpressionTextureSample>() ? 5 : 0;
+				// UMaterialExpressionTextureSample outputs: 0=RGB (float3), 5=RGBA (float4).
+				// A TextureObjectParameter derives from TextureSample but has a single output (the object).
+				const bool bSample = Pair.Value->IsA<UMaterialExpressionTextureSample>()
+					&& !Pair.Value->IsA<UMaterialExpressionTextureObjectParameter>();
+				const int32 OutPin = bSample ? 5 : 0;
 				In.Input.Connect(OutPin, Pair.Value);
 			}
 			Custom->Inputs.Add(In);
@@ -275,7 +312,8 @@ namespace SwashDemoHelpers
 		UTextureRenderTarget2D* FoamRT,
 		UTextureRenderTarget2D* DriftRT,
 		UTextureRenderTarget2D* FFTDispRT,
-		UTextureRenderTarget2D* FFTNormRT)
+		UTextureRenderTarget2D* FFTNormRT,
+		UTexture2D* FoamPlaceholder)
 	{
 		UMaterial* Mat = CreateOrReplaceAsset<UMaterial>(TEXT("/Game/Swash"), TEXT("M_SwashOcean"));
 		Mat->MaterialDomain = MD_Surface;
@@ -310,7 +348,16 @@ namespace SwashDemoHelpers
 
 		auto* SurfSample = AddRTParamSample(Mat, TEXT("SwashSurfaceTex"), SurfaceRT, SimUV, Zero, -600, -320);
 		auto* FoamSample = AddRTParamSample(Mat, TEXT("SwashFoamTex"), FoamRT, SimUV, Zero, -600, -140);
-		auto* DriftSample = AddRTParamSample(Mat, TEXT("SwashDriftTex"), DriftRT, SimUV, Zero, -600, 40);
+		// The foam look samples the simulation fields itself (quadratic B-spline with its gradient).
+		auto* FoamObj = AddTextureParamObject(Mat, TEXT("SwashFoamTex"), FoamRT, -600, 40);
+		auto* DriftObj = AddTextureParamObject(Mat, TEXT("SwashDriftTex"), DriftRT, -600, 100);
+		// Baked at run time by USwashFoamTextureSubsystem; ASwashShoreSimulationActor binds them.
+		auto* LaceObj = AddTextureParamObject(Mat, TEXT("SwashFoamLaceTex"), FoamPlaceholder, -600, 760);
+		auto* RaftObj = AddTextureParamObject(Mat, TEXT("SwashFoamRaftTex"), FoamPlaceholder, -600, 820);
+		auto* DomeObj = AddTextureParamObject(Mat, TEXT("SwashFoamDomeTex"), FoamPlaceholder, -600, 880);
+		auto* ResponseObj = AddTextureParamObject(Mat, TEXT("SwashFoamResponseTex"), FoamPlaceholder, -600, 940);
+		auto* MPCSun = AddMPCParam(Mat, MPC, TEXT("SunDirection"), -900, 540);
+		auto* MPCSunRadiance = AddMPCParam(Mat, MPC, TEXT("SunRadiance"), -900, 600);
 		auto* FFTDispSample = AddRTParamSample(Mat, TEXT("SwashFFTDispTex"), FFTDispRT, FFTUV, Zero, -600, 220);
 		FFTDispSample->SamplerSource = SSM_Wrap_WorldGroupSettings;
 		auto* FFTNormSample = AddRTParamSample(Mat, TEXT("SwashFFTNormalTex"), FFTNormRT, FFTUV, Zero, -600, 400);
@@ -375,7 +422,8 @@ namespace SwashDemoHelpers
 			{},
 			-220, -280);
 
-		// Pixel Shading Custom Node (BaseColor, Roughness, Normal, Scattering, Absorption, Caustics, Opacity)
+		// Pixel Shading Custom Node (BaseColor, Roughness, Normal, Scattering, Absorption, Caustics, Opacity, Emissive).
+		// The foam is upstream's baked foam look (SwashFoamLook.ush, from Zicore/swash foam.wgsl).
 		FString ShadeCode = TEXT(R"(
 			float2 originCm = OriginExtent.xy;
 			float extentCm = max(OriginExtent.z, 100.0f);
@@ -384,101 +432,47 @@ namespace SwashDemoHelpers
 			float edgeDistCm = 0.5f * extentCm - max(abs(relCm.x), abs(relCm.y));
 			float rimCm = max(DriftFoam.y, 200.0f);
 			float domainMask = smoothstep(0.0f, rimCm * 0.85f, edgeDistCm);
+			float2 simUV = clamp(relCm / extentCm + 0.5f, 0.0f, 1.0f);
+			float cellsPerMetre = max(OriginExtent.w, 1.0f) / (extentCm * 0.01f);
 
 			float depthM = lerp(3.5f, Surf.g, domainMask);
-			float foamRaw = lerp(FFTNorm.w * 0.14f, Foam.r, domainMask);
-			float bubbles = lerp(0.0f, Foam.g, domainMask);
-			float suspSand = lerp(0.0f, Foam.b, domainMask);
+			float bubbles = Foam.g * domainMask;
+			float suspSand = Foam.b * domainMask;
 
-			// Dual-phase flow-advected wispy foam lace (multi-octave warped fBM + fine bubble reticulation)
-			float driftMix = saturate(DriftFoam.x);
-			float4 driftM = Drift * domainMask;
-			float2 foamPhases[2] = { worldM - driftM.xy, worldM - driftM.zw };
-			float phaseResults[2] = { 0.0f, 0.0f };
-			float fbmPhases[2] = { 0.0f, 0.0f };
-			float webPhases[2] = { 0.0f, 0.0f };
-
-			[unroll] for (int ph = 0; ph < 2; ++ph)
-			{
-				float2 p = foamPhases[ph];
-				float2 w1 = float2(
-					sin(p.x * 1.15f + cos(p.y * 0.95f)),
-					cos(p.y * 1.07f - sin(p.x * 0.89f))
-				) * 0.35f;
-				float2 pw = p + w1;
-
-				float fbm = 0.0f;
-				float amp = 0.52f;
-				float2 fp = pw * 1.35f;
-				[unroll] for (int oct = 0; oct < 4; ++oct)
-				{
-					float2 ci = floor(fp);
-					float2 cf = frac(fp);
-					float2 cu = cf * cf * (3.0f - 2.0f * cf);
-					float h00 = frac(sin(dot(ci + float2(0.0f, 0.0f), float2(127.1f, 311.7f))) * 43758.5453f);
-					float h10 = frac(sin(dot(ci + float2(1.0f, 0.0f), float2(127.1f, 311.7f))) * 43758.5453f);
-					float h01 = frac(sin(dot(ci + float2(0.0f, 1.0f), float2(127.1f, 311.7f))) * 43758.5453f);
-					float h11 = frac(sin(dot(ci + float2(1.0f, 1.0f), float2(127.1f, 311.7f))) * 43758.5453f);
-					float nv = lerp(lerp(h00, h10, cu.x), lerp(h01, h11, cu.x), cu.y);
-					fbm += amp * nv;
-					fp = float2(fp.x * 1.68f - fp.y * 1.24f, fp.x * 1.24f + fp.y * 1.68f) + float2(13.7f, 29.3f);
-					amp *= 0.50f;
-				}
-
-				float2 bUv = pw * 9.5f + float2(fbm * 1.8f, -fbm * 1.6f);
-				float2 bCell = floor(bUv);
-				float2 bFrac = frac(bUv);
-				float bd1 = 8.0f, bd2 = 8.0f;
-				[unroll] for (int by = -1; by <= 1; ++by)
-				{
-					[unroll] for (int bx = -1; bx <= 1; ++bx)
-					{
-						float2 bg = float2((float)bx, (float)by);
-						float2 bc = bCell + bg;
-						float2 bh = frac(sin(float2(dot(bc, float2(127.1f, 311.7f)), dot(bc, float2(269.5f, 183.3f)))) * 43758.5453f);
-						float2 br = bg + (0.15f + 0.70f * bh) - bFrac;
-						float bd = dot(br, br);
-						if (bd < bd1) { bd2 = bd1; bd1 = bd; }
-						else if (bd < bd2) { bd2 = bd; }
-					}
-				}
-				float bubbleWeb = 1.0f - smoothstep(0.02f, 0.36f, sqrt(bd2) - sqrt(bd1));
-				fbmPhases[ph] = fbm;
-				webPhases[ph] = bubbleWeb;
-				phaseResults[ph] = saturate(fbm * 0.72f + bubbleWeb * 0.38f);
-			}
-
-			float lacePattern = lerp(phaseResults[1], phaseResults[0], driftMix);
-			float fbmBlend = lerp(fbmPhases[1], fbmPhases[0], driftMix);
-			float webBlend = lerp(webPhases[1], webPhases[0], driftMix);
-
-			// Dense creamy froth on active breaking crests -> feathery wispy streaked lace in trailing swash
-			float thickFoam = smoothstep(0.85f, 1.55f, foamRaw * (0.78f + 0.38f * fbmBlend));
-			float laceFoam = smoothstep(0.05f, 0.68f, foamRaw) * smoothstep(0.32f, 0.86f, lacePattern + foamRaw * 0.24f);
-			float whitecap = saturate((FFTNorm.w - 0.30f) * 0.80f * smoothstep(0.80f, 2.50f, depthM));
-			float foamCov = saturate(max(thickFoam, laceFoam * 0.88f) + whitecap * 0.45f);
-			foamCov *= lerp(1.0f, smoothstep(0.001f, 0.008f, depthM), domainMask);
-
-			// World-space surface normal: shallow-water slope + multi-scale distance-attenuated FFT ripples + foam bump
+			// World-space water normal: shallow-water slope + multi-scale distance-attenuated FFT ripples
 			float camDistM = length(WorldPos - CamPos) * 0.01f;
 			float distAtten = exp(-camDistM * 0.004f);
-			float3 swNormal = normalize(float3(Surf.b, Surf.a, 1.0f));
+			// The sim slope only inside the domain: outside, the clamped lookup would stretch the edge cells'
+			// normal over all the open water beyond, which then flashes with every swell passing the edge.
+			float3 swNormal = normalize(float3(float2(Surf.b, Surf.a) * domainMask, 1.0f));
 			float3 fftN1 = normalize(FFTNorm.xyz);
 			float3 fftN2 = normalize(FFTNorm2.xyz);
 			float2 fftTilt = fftN1.xy * 0.65f + float2(fftN2.x * 0.8f + fftN2.y * 0.6f, -fftN2.x * 0.6f + fftN2.y * 0.8f) * 0.35f;
 			float shallowRippleMask = lerp(0.18f, 1.0f, smoothstep(0.01f, 0.65f, depthM));
 			float fftWeight = lerp(1.0f, shallowRippleMask, domainMask) * distAtten;
 			float3 waterNormal = normalize(swNormal + float3(fftTilt, 0.0f) * 0.90f * fftWeight);
-			float3 foamPerturb = normalize(float3((webBlend - 0.5f) * 0.22f, (fbmBlend - 0.5f) * 0.22f, 1.0f));
-			OutNormal = normalize(lerp(waterNormal, foamPerturb, foamCov * 0.40f));
 
-			// SLW Opacity mixes between volumetric water BSDF (0.0) and opaque foam BRDF
-			float3 foamColor = lerp(float3(0.88f, 0.91f, 0.93f), float3(0.97f, 0.98f, 0.99f), thickFoam);
-			float3 baseCol = lerp(float3(0.0f, 0.0f, 0.0f), foamColor, foamCov);
-			OutOpacity = saturate(foamCov * 0.96f);
+			// Foam: the simulated density against the baked lace that drifts with the water. Offshore,
+			// the FFT whitecaps stand in for the density the solver does not make (upstream waves.whitecap).
+			float whitecap = saturate((FFTNorm.w - 0.30f) * 0.80f) * smoothstep(0.80f, 2.50f, depthM);
+			float3 viewDir = normalize(CamPos - WorldPos);
+			float3 sunDir = normalize(Sun.xyz + float3(0.0f, 0.0f, 1e-4f));
+			float weightB = 1.0f - saturate(DriftFoam.x);
+			float detail = 1.0f - smoothstep(30.0f, 50.0f, camDistM);
+			FSwashFoamShading fs = SwashFoamShade(
+				FoamObj, DriftObj, DriftObjSampler,
+				LaceTex, LaceTexSampler, RaftTex, DomeTex, ResponseTex,
+				simUV, cellsPerMetre, worldM, domainMask, whitecap, depthM,
+				ddx(worldM), ddy(worldM), waterNormal, sunDir, viewDir, SeaTime.y, weightB, detail);
+			// The water mesh sinks below dry sand, so foam can only show where there is water.
+			float foamCov = fs.Coverage * lerp(1.0f, smoothstep(0.0004f, 0.003f, depthM), domainMask);
 
+			OutNormal = normalize(lerp(waterNormal, fs.Normal, foamCov));
+			// SLW Opacity mixes between the volumetric water BSDF (0) and the opaque foam BRDF (1)
+			OutOpacity = foamCov;
 			float waterRough = lerp(0.022f, 0.16f, saturate(camDistM / 300.0f));
-			OutRoughness = lerp(waterRough, 0.48f, foamCov);
+			OutRoughness = lerp(waterRough, fs.Roughness, foamCov);
+			OutEmissive = fs.Emissive * SunRad.rgb * foamCov;
 
 			// SingleLayerWater absorption & scattering (1/cm): crystal-clear shallow swash -> coastal emerald-teal -> deep blue
 			float bubbleScatter = saturate(bubbles) * 0.012f + foamCov * 0.005f;
@@ -489,12 +483,12 @@ namespace SwashDemoHelpers
 
 			OutAbsorption = float3(0.0042f, 0.0014f, 0.0011f) + saturate(suspSand) * float3(0.0035f, 0.0045f, 0.0060f);
 
-			// Subtle shallow-water caustics + soft foam shadowing on seabed behind water
-			float caust = pow(saturate(webBlend * 0.85f), 2.2f) * smoothstep(2.2f, 0.10f, depthM) * (1.0f - foamCov);
+			// Subtle shallow-water caustics where the ripples converge + soft foam shadowing on the seabed
+			float caust = smoothstep(0.05f, 0.25f, length(fftTilt)) * smoothstep(2.2f, 0.10f, depthM) * (1.0f - foamCov);
 			float foamShadow = lerp(1.0f, 0.58f, saturate(foamCov * 0.85f + bubbles * 0.30f));
 			OutCaustics = (float3(1.0f, 1.0f, 1.0f) + caust * float3(0.32f, 0.42f, 0.46f)) * foamShadow;
 
-			return baseCol;
+			return fs.Albedo;
 		)");
 
 		auto* ShadeNode = AddCustomNode(
@@ -506,12 +500,20 @@ namespace SwashDemoHelpers
 				{ TEXT("WorldPos"), WorldPos },
 				{ TEXT("CamPos"), CamPos },
 				{ TEXT("OriginExtent"), MPCOrigin },
+				{ TEXT("SeaTime"), MPCSea },
 				{ TEXT("DriftFoam"), MPCFoam },
+				{ TEXT("Sun"), MPCSun },
+				{ TEXT("SunRad"), MPCSunRadiance },
 				{ TEXT("Surf"), SurfSample },
 				{ TEXT("Foam"), FoamSample },
-				{ TEXT("Drift"), DriftSample },
 				{ TEXT("FFTNorm"), FFTNormSample },
-				{ TEXT("FFTNorm2"), FFTNormSample2 }
+				{ TEXT("FFTNorm2"), FFTNormSample2 },
+				{ TEXT("FoamObj"), FoamObj },
+				{ TEXT("DriftObj"), DriftObj },
+				{ TEXT("LaceTex"), LaceObj },
+				{ TEXT("RaftTex"), RaftObj },
+				{ TEXT("DomeTex"), DomeObj },
+				{ TEXT("ResponseTex"), ResponseObj }
 			},
 			{
 				{ TEXT("OutRoughness"), CMOT_Float1 },
@@ -519,9 +521,11 @@ namespace SwashDemoHelpers
 				{ TEXT("OutScattering"), CMOT_Float3 },
 				{ TEXT("OutAbsorption"), CMOT_Float3 },
 				{ TEXT("OutCaustics"), CMOT_Float3 },
-				{ TEXT("OutOpacity"), CMOT_Float1 }
+				{ TEXT("OutOpacity"), CMOT_Float1 },
+				{ TEXT("OutEmissive"), CMOT_Float3 }
 			},
 			-180, 120);
+		ShadeNode->IncludeFilePaths.Add(TEXT("/Plugin/SwashShore/Private/SwashFoamLook.ush"));
 
 		auto* MetallicZero = NewObject<UMaterialExpressionConstant>(Mat);
 		MetallicZero->R = 0.0f;
@@ -557,6 +561,7 @@ namespace SwashDemoHelpers
 		EdData->Roughness.Connect(1, ShadeNode);
 		EdData->Normal.Connect(2, ShadeNode);
 		EdData->Opacity.Connect(6, ShadeNode);
+		EdData->EmissiveColor.Connect(7, ShadeNode);
 		EdData->WorldPositionOffset.Connect(0, WPONode);
 
 		Mat->SetMaterialUsage(MATUSAGE_Water);
@@ -1302,7 +1307,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		GPUQuadTreeCVar->Set(0, ECVF_SetByCode);
 	}
 
-	FString OutputDir = TEXT("e:/tests/UnrealShore_20261218/screenshots");
+	FString OutputDir = FPaths::ProjectSavedDir() / TEXT("SwashDemoCaptures");
 	FParse::Value(*Params, TEXT("-OutputDir="), OutputDir);
 
 	UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: BuildDemo=%d Capture=%d OutputDir=%s"),
@@ -1327,6 +1332,12 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		AddVecParam(TEXT("SimOriginAndExtent"), FLinearColor(-1000.0f, 0.0f, 8000.0f, 512.0f));
 		AddVecParam(TEXT("SeaLevelAndTime"), FLinearColor(0.0f, 0.0f, 44.0f, 7.7f));
 		AddVecParam(TEXT("DriftAndFoamParams"), FLinearColor(0.0f, 600.0f, 3600.0f, 1.15f));
+		{
+			// Foam look sun: unit vector towards the demo sun, and its colour times illuminance (lux).
+			const FVector ToSun = -FRotator(-16.0f, -18.0f, 0.0f).Vector();
+			AddVecParam(TEXT("SunDirection"), FLinearColor(float(ToSun.X), float(ToSun.Y), float(ToSun.Z), 0.0f));
+			AddVecParam(TEXT("SunRadiance"), FLinearColor::MakeFromColorTemperature(5200.0f) * 10.0f);
+		}
 		MPC->PostEditChange();
 		SwashDemoHelpers::SaveAssetPackage(MPC);
 
@@ -1339,7 +1350,8 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		UTextureRenderTarget2D* FFTNormRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashFFTNormal"), 256, RTF_RGBA16f, TA_Wrap);
 
 		// 3. Build Materials & Boulder Mesh
-		UMaterial* OceanMat = SwashDemoHelpers::BuildOceanMaterial(MPC, SurfaceRT, FoamRT, DriftRT, FFTDispRT, FFTNormRT);
+		UTexture2D* FoamPlaceholder = SwashDemoHelpers::CreateFoamPlaceholderTexture();
+		UMaterial* OceanMat = SwashDemoHelpers::BuildOceanMaterial(MPC, SurfaceRT, FoamRT, DriftRT, FFTDispRT, FFTNormRT, FoamPlaceholder);
 		UMaterial* LandscapeMat = SwashDemoHelpers::BuildLandscapeMaterial(MPC, SurfaceRT, FoamRT, SandStateRT);
 		UMaterial* BoulderMat = SwashDemoHelpers::BuildBoulderMaterial(MPC, FoamRT);
 		UStaticMesh* BoulderMesh = SwashDemoHelpers::BuildGraniteBoulderMesh(BoulderMat);
@@ -1348,6 +1360,20 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		if (GShaderCompilingManager)
 		{
 			GShaderCompilingManager->FinishAllCompilation();
+		}
+		for (UMaterial* Built : { OceanMat, LandscapeMat, BoulderMat })
+		{
+			const FMaterialResource* Res = Built ? Built->GetMaterialResource(GMaxRHIShaderPlatform) : nullptr;
+			if (!Res)
+			{
+				continue;
+			}
+			for (const FString& Err : Res->GetCompileErrors())
+			{
+				UE_LOG(LogTemp, Error, TEXT("SwashDemoBuilder: %s: %s"), *Built->GetName(), *Err);
+			}
+			UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: MaterialCheck %s Errors=%d ShaderMapComplete=%d"),
+				*Built->GetName(), Res->GetCompileErrors().Num(), Res->GetGameThreadShaderMap() ? 1 : 0);
 		}
 
 		// 4. Create World & Save Map
@@ -1631,9 +1657,33 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 
 			// Warm up GPU simulation for 14.5 seconds (870 frames at 60Hz) so multiple wave trains break & wet the beach
 			UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: Stepping live GPU simulation (14.5s = 870 frames)..."));
-			for (int32 Frame = 0; Frame < 870; ++Frame)
+			// Diagnostics: -FoamTimeline steps 60 s and logs offshore foam every second.
+			const bool bFoamTimeline = FParse::Param(*Params, TEXT("FoamTimeline"));
+			const int32 WarmFrames = bFoamTimeline ? 3600 : 870;
+			for (int32 Frame = 0; Frame < WarmFrames; ++Frame)
 			{
 				SwashActor->StepSimulation(1.0f / 60.0f);
+				if (bFoamTimeline && (Frame % 60) == 59 && SwashActor->FoamRT)
+				{
+					FlushRenderingCommands();
+					TArray<FLinearColor> F;
+					SwashActor->FoamRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(F);
+					const int32 N = FMath::RoundToInt(FMath::Sqrt(float(F.Num())));
+					FString Line;
+					for (int32 Band = 0; Band < 10; ++Band) // X -50 .. 0 m in 5 m bands
+					{
+						double Sum = 0; int32 Above = 0, Thick = 0, Count = 0;
+						for (int32 y = 0; y < N; ++y)
+						{
+							for (int32 x = Band * N / 16; x < (Band + 1) * N / 16; ++x)
+							{
+								const float D = F[y * N + x].R; Sum += D; Above += D >= 0.004f; Thick += D >= 0.1f; ++Count;
+							}
+						}
+						Line += FString::Printf(TEXT(" %3d/%3d"), FMath::RoundToInt(100.0 * Above / Count), FMath::RoundToInt(100.0 * Thick / Count));
+					}
+					UE_LOG(LogTemp, Display, TEXT("FoamTimeline t=%2ds  %%>=0.004/%%>=0.1 per 5m band from X=-50:%s"), (Frame + 1) / 60, *Line);
+				}
 				if ((Frame % 30) == 0)
 				{
 					FlushRenderingCommands();
@@ -1655,6 +1705,29 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 				for (const FLinearColor& C : SandVals) { MaxWet = FMath::Max(MaxWet, C.R); }
 				UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: SimCheck MaxDepth=%.3fm MaxFoam=%.3f MaxWet=%.3f (SurfSamples=%d)"),
 					MaxDepth, MaxFoam, MaxWet, SurfVals.Num());
+
+				// Foam profile across the shore: 16 bands along sim u (world +X, i.e. offshore -> beach).
+				const int32 N = FMath::RoundToInt(FMath::Sqrt(float(FoamVals.Num())));
+				if (N > 0 && FoamVals.Num() == N * N && SurfVals.Num() == N * N)
+				{
+					const float X0 = SwashActor->GetActorLocation().X * 0.01f - 0.5f * SwashActor->SimExtentMeters;
+					for (int32 Band = 0; Band < 16; ++Band)
+					{
+						double SumR = 0, SumG = 0, SumDepth = 0; int32 Above = 0, Wet = 0, Count = 0;
+						for (int32 y = 0; y < N; ++y)
+						{
+							for (int32 x = Band * N / 16; x < (Band + 1) * N / 16; ++x)
+							{
+								const FLinearColor& F = FoamVals[y * N + x];
+								SumR += F.R; SumG += F.G; Above += F.R >= 0.004f ? 1 : 0; ++Count;
+								if (SurfVals[y * N + x].G > 0.004f) { SumDepth += SurfVals[y * N + x].G; ++Wet; }
+							}
+						}
+						UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: FoamBand X=%6.1fm density=%.4f above0.004=%5.1f%% bubbles=%.4f depth=%.2fm wet=%5.1f%%"),
+							X0 + (Band + 0.5f) * SwashActor->SimExtentMeters / 16.0f, SumR / Count, 100.0 * Above / Count, SumG / Count,
+							Wet ? SumDepth / Wet : 0.0, 100.0 * Wet / Count);
+					}
+				}
 			}
 
 			if (WaterZone)

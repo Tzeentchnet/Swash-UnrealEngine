@@ -1,0 +1,486 @@
+// Copyright UnrealShore. Translated from Zicore/swash src/render/foam/foamBake.wgsl (339d120, MIT).
+//
+// One-off bake for the foam look. Every entry point writes tileable data.
+//
+//   CS_Seed -> CS_Relax (n times)   packs discs of many sizes the way bubbles pack on water
+//   CS_Separate                     removes the last overlaps (domes only)
+//   CS_RasterRaft                   dense small bubbles
+//   CS_RasterDome                   sparse large bubbles as exact distance data
+//   CS_RasterLace                   network of holes between which thick foam survives
+//   CS_Histogram -> CS_Cumulate     turns any raw field into ranks, so "threshold" means "share of area"
+//   CS_RankLace                     the same for the lace, and steepens it in the direction of the run-up
+//   CS_FinishRaft, CS_FinishLace    final channels
+//   CS_Respond -> CS_RespondTable   what the bubbles add up to once they are smaller than a pixel
+//
+// Mips are built on the CPU (box filter, all channels are linear quantities). Driven by SwashFoamBake.cpp.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/SwashShore/Private/SwashFoamLook.ush"
+
+// struct FoamBake (upstream P.*)
+uint Grid;
+uint Size;
+uint Salt;
+float Tile;
+float RMin;
+float RMax;
+float RPow;
+float Keep;
+float Contact;
+float Attract;
+float Reach;
+float Roam;
+float Cluster;
+float ClusterFreq;
+float Smoothing;
+float SolidOnly;
+
+StructuredBuffer<float4> DiscsIn;
+RWStructuredBuffer<float4> DiscsOut;
+Texture2D<float4> RawTex;
+RWTexture2D<float4> RawOut;
+RWStructuredBuffer<uint> Bins;
+RWStructuredBuffer<float> CdfOut;
+StructuredBuffer<float> Cdf;
+RWTexture2D<float4> DstOut;
+RWStructuredBuffer<float4> CurveOut;
+StructuredBuffer<float4> Curve;
+
+#define foam_BINS 4096u
+/** How far thick foam runs ahead of thin foam, metres per unit of G. */
+#define foam_SKEW 0.020f
+
+// ------------------------------------------------------------------ random
+
+uint3 foam_pcg(uint3 v)
+{
+	uint3 x = v * 1664525u + 1013904223u;
+	x.x += x.y * x.z; x.y += x.z * x.x; x.z += x.x * x.y;
+	x ^= x >> 16u;
+	x.x += x.y * x.z; x.y += x.z * x.x; x.z += x.x * x.y;
+	return x;
+}
+
+float3 foam_rand3(uint2 c, uint key)
+{
+	return float3(foam_pcg(uint3(c, key + Salt * 7919u)) >> 8u) / 16777216.0f;
+}
+
+/** Gradient noise with an integer period, about -1..1. */
+float foam_noise(float2 p, uint period, uint key)
+{
+	float2 c = floor(p);
+	float2 f = p - c;
+	float2 w = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+	float s = 0.0f;
+	for (uint k = 0u; k < 4u; k++)
+	{
+		uint2 o = uint2(k & 1u, k >> 1u);
+		int per = int(period);
+		uint2 cell = uint2((int2(c) + int2(o) + int2(per * 64, per * 64)) % int2(per, per));
+		float a = foam_rand3(cell, key).x * 6.2831853f;
+		float g = dot(float2(cos(a), sin(a)), f - float2(o));
+		float2 u = lerp(1.0f - w, w, float2(o));
+		s += g * u.x * u.y;
+	}
+	return s * 1.55f;
+}
+
+// ------------------------------------------------------------------ packing
+// One disc per grid cell: xy = centre in cells, z = radius in cells (0 = empty), w = random.
+
+uint foam_index(int2 c)
+{
+	int g = int(Grid);
+	int2 w = ((c % int2(g, g)) + int2(g, g)) % int2(g, g);
+	return uint(w.y * g + w.x);
+}
+
+/** Shift that brings a disc fetched through the wrapped index next to the unwrapped cell c. */
+float2 foam_shift(int2 c)
+{
+	float g = float(Grid);
+	return floor(float2(c) / g) * g;
+}
+
+[numthreads(8, 8, 1)]
+void CS_Seed(uint3 id : SV_DispatchThreadID)
+{
+	if (any(id.xy >= uint2(Grid, Grid))) { return; }
+	float3 a = foam_rand3(id.xy, 11u);
+	float3 b = foam_rand3(id.xy, 23u);
+	// Clustered survival: neighbours in a lucky area tend to live together.
+	float cl = 0.5f + 0.5f * foam_noise((float2(id.xy) + 0.5f) * ClusterFreq / float(Grid), uint(ClusterFreq), 5u);
+	bool alive = b.x < Keep * lerp(1.0f, 2.0f * cl * cl * 1.6f, Cluster);
+	float r = RMin + (RMax - RMin) * pow(a.z, RPow);
+	DiscsOut[id.y * Grid + id.x] = float4(float2(id.xy) + 0.5f + (a.xy - 0.5f) * 0.95f, alive ? r : 0.0f, b.y);
+}
+
+[numthreads(8, 8, 1)]
+void CS_Relax(uint3 id : SV_DispatchThreadID)
+{
+	if (any(id.xy >= uint2(Grid, Grid))) { return; }
+	uint i = id.y * Grid + id.x;
+	float4 me = DiscsIn[i];
+	if (me.z <= 0.0f) { DiscsOut[i] = me; return; }
+	float2 push = float2(0.0f, 0.0f);
+	for (int y = -3; y <= 3; y++)
+	{
+		for (int x = -3; x <= 3; x++)
+		{
+			if (x == 0 && y == 0) { continue; }
+			int2 c = int2(id.xy) + int2(x, y);
+			float4 o = DiscsIn[foam_index(c)];
+			if (o.z <= 0.0f) { continue; }
+			float2 d = me.xy - (o.xy + foam_shift(c));
+			float l = max(length(d), 1e-4f);
+			float touch = (me.z + o.z) * Contact;
+			float share = o.z * o.z / (me.z * me.z + o.z * o.z);
+			if (l < touch)
+			{
+				push += d / l * (touch - l) * share;
+			}
+			else if (l < touch + Reach)
+			{
+				push -= d / l * Attract * min(l - touch, 0.15f) * share;
+			}
+		}
+	}
+	float2 home = float2(id.xy) + 0.5f;
+	float2 p = me.xy + clamp(push * 0.55f, float2(-0.25f, -0.25f), float2(0.25f, 0.25f));
+	DiscsOut[i] = float4(home + clamp(p - home, float2(-Roam, -Roam), float2(Roam, Roam)), me.zw);
+}
+
+/** Removes the last overlaps: of two discs that still touch too much, the smaller one gives way. */
+[numthreads(8, 8, 1)]
+void CS_Separate(uint3 id : SV_DispatchThreadID)
+{
+	if (any(id.xy >= uint2(Grid, Grid))) { return; }
+	uint i = id.y * Grid + id.x;
+	float4 me = DiscsIn[i];
+	if (me.z > 0.0f)
+	{
+		for (int y = -3; y <= 3; y++)
+		{
+			for (int x = -3; x <= 3; x++)
+			{
+				int2 c = int2(id.xy) + int2(x, y);
+				uint k = foam_index(c);
+				float4 o = DiscsIn[k];
+				if (o.z <= 0.0f || k == i || o.z < DiscsIn[i].z || (o.z == DiscsIn[i].z && k < i)) { continue; }
+				me.z = min(me.z, length(me.xy - o.xy - foam_shift(c)) * 0.985f - o.z);
+			}
+		}
+		if (me.z < RMin * 0.7f) { me.z = 0.0f; }
+	}
+	DiscsOut[i] = me;
+}
+
+// ------------------------------------------------------------------ raft: dense small bubbles
+// raw = height 0..1, disc coordinate xy (unit circle = bubble edge), pop order (not yet ranked)
+
+[numthreads(8, 8, 1)]
+void CS_RasterRaft(uint3 id : SV_DispatchThreadID)
+{
+	float g = float(Grid);
+	float2 p = (float2(id.xy) + 0.5f) / float(Size) * g;
+	int2 cell = int2(floor(p));
+	float best = -1e9f;
+	float2 bd = float2(0.0f, 0.0f);
+	float br = 1.0f;
+	float2 bc = float2(0.0f, 0.0f);
+	float bw = 0.0f;
+	for (int y = -3; y <= 3; y++)
+	{
+		for (int x = -3; x <= 3; x++)
+		{
+			int2 c = cell + int2(x, y);
+			float4 o = DiscsIn[foam_index(c)];
+			if (o.z <= 0.0f) { continue; }
+			float2 ctr = o.xy + foam_shift(c);
+			float2 d = p - ctr;
+			float q = o.z * o.z - dot(d, d);
+			if (q > best) { best = q; bd = d; br = o.z; bc = ctr; bw = o.w; }
+		}
+	}
+	float rho = length(bd) / br;
+	float2 n = bd / br;
+	if (rho > 1.0f) { n = n / rho; rho = 1.0f; }
+	// Spherical cap that stands 0.62 radii above its contact circle.
+	float R = 1.116f;
+	float cap = (sqrt(max(R * R - rho * rho, 0.0f)) - (R - 0.62f)) / 0.62f;
+	float h = max(cap, 0.0f) * br / RMax;
+	// Bubbles pop in patches: neighbours share part of their luck, at two scales.
+	float2 uv = bc / g;
+	float patchy = foam_noise(uv * 26.0f, 26u, 31u) + foam_noise(uv * 71.0f, 71u, 37u) * 0.8f;
+	// Small ones go first: pressure drives their gas into larger neighbours.
+	float order = bw + patchy * 0.62f - (br - RMin) / (RMax - RMin) * 0.45f;
+	RawOut[id.xy] = float4(h, n, order * 0.26f + 0.37f);
+}
+
+// ------------------------------------------------------------------ domes: sparse large bubbles
+// Offset from the centre and distance to the edge interpolate exactly, so the edge stays
+// sharp however close the camera gets. dst = offset xy (mm), edge distance (mm, > 0 inside), pop order.
+
+[numthreads(8, 8, 1)]
+void CS_RasterDome(uint3 id : SV_DispatchThreadID)
+{
+	float g = float(Grid);
+	float2 p = (float2(id.xy) + 0.5f) / float(Size) * g;
+	int2 cell = int2(floor(p));
+	float mm = Tile / g * 1000.0f;
+	float best = -1e9f;
+	float2 bd = float2(0.0f, 0.0f);
+	float2 bc = float2(0.0f, 0.0f);
+	float bw = 0.0f;
+	for (int y = -3; y <= 3; y++)
+	{
+		for (int x = -3; x <= 3; x++)
+		{
+			int2 c = cell + int2(x, y);
+			float4 o = DiscsIn[foam_index(c)];
+			if (o.z <= 0.0f) { continue; }
+			float2 d = p - o.xy - foam_shift(c);
+			// The shader picks a different subset per tile; a bubble on the border would be cut in half.
+			float2 at = frac(o.xy / g) * g;
+			if (any(at < o.z * 1.1f) || any(at > g - o.z * 1.1f)) { continue; }
+			float q = o.z - length(d);
+			if (q > best) { best = q; bd = d; bw = o.w; bc = o.xy; }
+		}
+	}
+	// Neighbours share most of their luck, so pairs and short chains appear and vanish together.
+	float luck = frac(foam_noise(frac(bc / g) * 17.0f, 17u, 29u) * 1.7f + bw * 0.28f);
+	DstOut[id.xy] = float4(bd * mm, max(best, -1.0f) * mm, luck);
+}
+
+// ------------------------------------------------------------------ lace
+// Foam on moving water opens round holes of very different size. What is left between them
+// is the lace. The raw field is the smooth distance to the nearest holes: largest in the
+// knots where three holes meet (they survive longest), lowest in the middle of big holes.
+
+[numthreads(8, 8, 1)]
+void CS_RasterLace(uint3 id : SV_DispatchThreadID)
+{
+	float g = float(Grid);
+	float2 uv = (float2(id.xy) + 0.5f) / float(Size);
+	float2 p = uv * g;
+	// Turbulence bends the outlines. Frequencies are whole numbers per tile to stay tileable.
+	float f0 = round(g * 0.42f); float f1 = round(g * 0.95f); float f2 = round(g * 2.3f);
+	p += float2(foam_noise(uv * f0, uint(f0), 41u), foam_noise(uv * f0, uint(f0), 43u)) * 0.46f;
+	p += float2(foam_noise(uv * f1, uint(f1), 47u), foam_noise(uv * f1, uint(f1), 53u)) * 0.24f;
+	p += float2(foam_noise(uv * f2, uint(f2), 59u), foam_noise(uv * f2, uint(f2), 61u)) * 0.07f;
+	int2 cell = int2(floor(p));
+	float sharp = Smoothing;
+	float acc = 0.0f;
+	for (int y = -3; y <= 3; y++)
+	{
+		for (int x = -3; x <= 3; x++)
+		{
+			int2 c = cell + int2(x, y);
+			uint k = foam_index(c);
+			float4 o = DiscsIn[k];
+			if (o.z <= 0.0f) { continue; }
+			float3 shape = foam_rand3(uint2(k, 97u), 83u);
+			float2 d = p - o.xy - foam_shift(c);
+			// Elongated along a random direction.
+			float a = shape.x * 3.14159265f;
+			float2 e = float2(cos(a), sin(a));
+			d += e * dot(d, e) * (1.0f / (1.0f + 0.6f * shape.y) - 1.0f);
+			// Each hole is a soft bowl. Relative distance makes big holes open earlier; a weak hole
+			// stays shallow and keeps a veil of bubbles long after its neighbours are clear.
+			float s = (length(d) - o.z) / (0.55f + 0.45f * o.z);
+			acc += exp(-(s < 0.0f ? s * lerp(0.22f, 1.0f, smoothstep(0.30f, 0.62f, shape.z)) : s) * sharp);
+		}
+	}
+	float v = -log(max(acc, 1e-12f)) / sharp;
+	// Slow change of the mesh: some areas keep a veil, others tear open.
+	float s0 = round(g * 0.16f); float s1 = round(g * 0.34f);
+	v += foam_noise(uv * s0, uint(s0), 67u) * 0.13f + foam_noise(uv * s1, uint(s1), 71u) * 0.12f;
+	// Knots and weak links along the threads.
+	float l0 = round(g * 1.25f); float l1 = round(g * 2.4f);
+	v += foam_noise(uv * l0, uint(l0), 101u) * 0.13f + foam_noise(uv * l1, uint(l1), 103u) * 0.075f;
+	// Ragged edges.
+	float r0 = round(g * 4.6f); float r1 = round(g * 9.7f);
+	v += foam_noise(uv * r0, uint(r0), 73u) * 0.040f + foam_noise(uv * r1, uint(r1), 79u) * 0.016f;
+	RawOut[id.xy] = float4(0.0f, 0.0f, 0.0f, 0.5f - v * 0.22f);
+}
+
+// ------------------------------------------------------------------ ranking
+
+[numthreads(8, 8, 1)]
+void CS_Histogram(uint3 id : SV_DispatchThreadID)
+{
+	if (any(id.xy >= uint2(Size, Size))) { return; }
+	float4 t = RawTex.Load(int3(id.xy, 0));
+	if (SolidOnly > 0.5f && t.x <= 0.0f) { return; }
+	uint unused;
+	InterlockedAdd(Bins[uint(clamp(t.w, 0.0f, 0.99999f) * float(foam_BINS))], 1u, unused);
+}
+
+[numthreads(1, 1, 1)]
+void CS_Cumulate(uint3 id : SV_DispatchThreadID)
+{
+	uint total = 0u;
+	for (uint i = 0u; i < foam_BINS; i++) { total += Bins[i]; }
+	uint run = 0u;
+	for (uint j = 0u; j < foam_BINS; j++)
+	{
+		run += Bins[j];
+		Bins[j] = run;
+	}
+	// Average over neighbouring bins: counting noise in the curve would show up as contour lines in the relief.
+	int w = 48;
+	for (int n = 0; n <= int(foam_BINS); n++)
+	{
+		float sum = 0.0f;
+		for (int k = -w; k <= w; k++)
+		{
+			int b = n + k - 1;
+			sum += (b < 0) ? 0.0f : float(Bins[clamp(b, 0, int(foam_BINS) - 1)]);
+		}
+		CdfOut[n] = sum / float(2 * w + 1) / float(max(total, 1u));
+	}
+}
+
+float foam_rank(float v)
+{
+	float x = clamp(v, 0.0f, 0.99999f) * float(foam_BINS);
+	uint i = uint(x);
+	return lerp(Cdf[i], Cdf[i + 1u], x - float(i));
+}
+
+/** Inverse normal distribution (Acklam style rational fit, enough for a texture). */
+float foam_probit(float u)
+{
+	float p = clamp(u, 0.0005f, 0.9995f);
+	float q = min(p, 1.0f - p);
+	float t = sqrt(-2.0f * log(q));
+	float z = t - (2.515517f + 0.802853f * t + 0.010328f * t * t) / (1.0f + 1.432788f * t + 0.189269f * t * t + 0.001308f * t * t * t);
+	return p < 0.5f ? -z : z;
+}
+
+/** The runtime texture is RGBA8: store what it will hold, so the response bake averages the same values. */
+float4 foam_unorm8(float4 v) { return round(saturate(v) * 255.0f) / 255.0f; }
+
+[numthreads(8, 8, 1)]
+void CS_FinishRaft(uint3 id : SV_DispatchThreadID)
+{
+	float4 t = RawTex.Load(int3(id.xy, 0));
+	DstOut[id.xy] = foam_unorm8(float4(t.x, t.yz * 0.5f + 0.5f, foam_rank(t.w)));
+}
+
+float foam_lace_rank(float2 p)
+{
+	int2 n = int2(int(Size), int(Size));
+	int2 c = int2(floor(p));
+	// Port: the demo's run-up is towards world +X (texture u), where upstream's runs towards +z (v).
+	float a = RawTex.Load(int3((c + n) % n, 0)).w;
+	float b = RawTex.Load(int3((c + int2(1, 0) + n) % n, 0)).w;
+	return foam_probit(foam_rank(lerp(a, b, frac(p.x))));
+}
+
+/**
+ * Gaussian rank of the lace field, steepened towards the beach the way a wave steepens: thick
+ * foam is pushed ahead. Ridges get a crisp leading edge and fade into a veil behind it.
+ */
+[numthreads(8, 8, 1)]
+void CS_RankLace(uint3 id : SV_DispatchThreadID)
+{
+	float2 p = float2(id.xy);
+	float reach = foam_SKEW * float(Size) / Tile;
+	float G = foam_lace_rank(p);
+	// Low G = thick foam = carried farther. Damped fixed point of G = field(x + reach * G).
+	for (int k = 0; k < 6; k++) { G = lerp(G, foam_lace_rank(float2(p.x + reach * clamp(G, -2.5f, 2.5f), p.y)), 0.7f); }
+	RawOut[id.xy] = float4(G, G, G, G);
+}
+
+float foam_lace_at(int2 c)
+{
+	int2 n = int2(int(Size), int(Size));
+	return RawTex.Load(int3((c + n) % n, 0)).x;
+}
+
+/** dst = gaussian rank G (mean 0, deviation 1), gradient of G per metre, G squared. */
+[numthreads(8, 8, 1)]
+void CS_FinishLace(uint3 id : SV_DispatchThreadID)
+{
+	int2 c = int2(id.xy);
+	float k = float(Size) / Tile;
+	float mean = 0.0f;
+	for (int j = -1; j <= 1; j++)
+	{
+		for (int i = -1; i <= 1; i++) { mean += foam_lace_at(c + int2(i, j)) * float((2 - abs(i)) * (2 - abs(j))) / 16.0f; }
+	}
+	// The gradient comes from a wider window (gaussian, about 1.5 cm): mounds are smooth although their outline is ragged.
+	float2 g = float2(0.0f, 0.0f);
+	float spread = 0.015f * k / 2.0f;
+	int stride = max(1, int(round(spread * 0.5f)));
+	float norm = 0.0f;
+	for (int jj = -5; jj <= 5; jj++)
+	{
+		for (int ii = -5; ii <= 5; ii++)
+		{
+			float2 d = float2(float(ii), float(jj)) * float(stride);
+			float w = exp(-0.5f * dot(d, d) / (spread * spread));
+			g += foam_lace_at(c + int2(ii, jj) * stride) * d * w;
+			norm += 0.5f * dot(d, d) * w;
+		}
+	}
+	DstOut[id.xy] = float4(mean, g / norm * k, mean * mean);
+}
+
+// ------------------------------------------------------------------ response
+// What the bubbles add up to once they are smaller than a pixel: average of the run-time
+// function over the real raft, for every thickness (x) and spread of thickness (y).
+
+[numthreads(8, 8, 1)]
+void CS_Respond(uint3 id : SV_DispatchThreadID)
+{
+	// One row of invocations per thickness, each averages its own share of the raft.
+	float T = lerp(foam_T_MIN, foam_T_MAX, float(id.y) / 63.0f);
+	float soft = 0.03f;
+	float alive = foam_alive(T, 0.36f);
+	float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	uint n = 1024u;
+	uint dimX, dimY;
+	RawTex.GetDimensions(dimX, dimY);
+	for (uint k = 0u; k < n; k++)
+	{
+		uint3 r = foam_pcg(uint3(k, id.x, 5u)) % uint3(dimX, dimY, 7u);
+		float4 t = RawTex.Load(int3(r.xy, 0));
+		float2 m = t.yz * 2.0f - 1.0f;
+		float e = smoothstep(-soft, soft, alive * (1.0f + 2.0f * soft) - soft - t.w);
+		float top = t.x / max(foam_cap(length(m)), 0.08f) * e;
+		// Arcs and shaded sides depend on the direction of the sun; a typical low one stands for all.
+		FoamMicro o = foam_micro(t.x * e, top, T, m.x / max(length(m), 0.05f) * 0.92f, t.w, 0.0f, 0.25f);
+		sum += float4(o.white, o.film, o.pit, o.dim);
+	}
+	CurveOut[id.y * 64u + id.x] = sum / float(n);
+}
+
+float4 foam_curve_at(float T)
+{
+	float x = clamp((T - foam_T_MIN) / (foam_T_MAX - foam_T_MIN), 0.0f, 1.0f) * 63.0f;
+	uint i = min(uint(x), 62u);
+	float4 a = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	float4 b = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	for (uint k = 0u; k < 64u; k++) { a += Curve[i * 64u + k]; b += Curve[(i + 1u) * 64u + k]; }
+	return lerp(a, b, x - float(i)) / 64.0f;
+}
+
+[numthreads(4, 4, 1)]
+void CS_RespondTable(uint3 id : SV_DispatchThreadID)
+{
+	float T = lerp(foam_T_MIN, foam_T_MAX, float(id.x) / 63.0f);
+	float spread = foam_SPREAD_MAX * float(id.y) / 15.0f;
+	float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	float total = 0.0f;
+	for (int k = -8; k <= 8; k++)
+	{
+		float z = float(k) * 0.3f;
+		float w = exp(-0.5f * z * z);
+		sum += foam_curve_at(T + z * spread) * w;
+		total += w;
+	}
+	DstOut[id.xy] = sum / total;
+}

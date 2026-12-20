@@ -5,6 +5,7 @@
 #include "SwashSimulationTypes.h"
 #include "SwashShoreSimulationActor.generated.h"
 
+class ADirectionalLight;
 class ALandscapeProxy;
 class AWaterBodyOcean;
 class UMaterialInterface;
@@ -71,6 +72,10 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|Scene")
 	TObjectPtr<UMaterialParameterCollection> TargetMPC = nullptr;
+
+	/** Sun for the foam look (crescents, self-shadowing, glints). Found in the level if left empty. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|Scene")
+	TObjectPtr<ADirectionalLight> TargetSun = nullptr;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|RenderTargets")
 	TObjectPtr<UTextureRenderTarget2D> SurfaceRT = nullptr;

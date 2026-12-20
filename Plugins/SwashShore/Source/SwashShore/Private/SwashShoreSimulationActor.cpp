@@ -1,7 +1,10 @@
 #include "SwashShoreSimulationActor.h"
+#include "SwashFoamTextures.h"
 #include "SwashSimulationRenderer.h"
 #include "SwashWaterWaves.h"
 
+#include "Components/DirectionalLightComponent.h"
+#include "Engine/DirectionalLight.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -13,6 +16,8 @@
 #include "WaterBodyOceanComponent.h"
 
 static constexpr float SwashDriftPeriodSeconds = 2.4f;
+
+
 
 ASwashShoreSimulationActor::ASwashShoreSimulationActor()
 {
@@ -81,6 +86,19 @@ void ASwashShoreSimulationActor::AutoDiscoverSceneActors()
 		{
 			TargetOcean = *It;
 			break;
+		}
+	}
+
+	if (!TargetSun)
+	{
+		// Prefer the light that drives the sky atmosphere; otherwise the first directional light.
+		for (TActorIterator<ADirectionalLight> It(World); It; ++It)
+		{
+			const UDirectionalLightComponent* Comp = Cast<UDirectionalLightComponent>(It->GetLightComponent());
+			if (!TargetSun || (Comp && Comp->IsUsedAsAtmosphereSunLight()))
+			{
+				TargetSun = *It;
+			}
 		}
 	}
 }
@@ -278,7 +296,22 @@ void ASwashShoreSimulationActor::PushMaterialParameters()
 	const FVector OriginCm = GetActorLocation();
 	const float ExtentCm = SimExtentMeters * 100.0f;
 	const float Phase = FMath::Fmod(DriftClock, SwashDriftPeriodSeconds) / SwashDriftPeriodSeconds;
-	const float DriftMix = 0.5f - 0.5f * FMath::Cos(2.0f * PI * Phase);
+	// Phase A restarts at Phase 0, B at 0.5. The foam look reads weightB = 1 - DriftMix = |1 - 2 Phase|
+	// (upstream driftMix): all weight on B when A restarts and on A when B restarts. foam_phase_weight
+	// times each patch's switch against this linear ramp.
+	const float DriftMix = 1.0f - FMath::Abs(1.0f - 2.0f * Phase);
+
+	// Sun for the foam look: unit vector towards the sun, and its colour times illuminance (lux).
+	FVector SunDir(0.26f, -0.08f, 0.96f);
+	FLinearColor SunRadiance(10.0f, 9.2f, 8.1f, 1.0f);
+	if (TargetSun)
+	{
+		if (const ULightComponent* SunComp = TargetSun->GetLightComponent())
+		{
+			SunDir = -SunComp->GetDirection();
+			SunRadiance = SunComp->GetColoredLightBrightness() * (SunComp->IsVisible() ? 1.0f : 0.0f);
+		}
+	}
 
 	if (World && TargetMPC)
 	{
@@ -291,13 +324,32 @@ void ASwashShoreSimulationActor::PushMaterialParameters()
 		UKismetMaterialLibrary::SetVectorParameterValue(
 			World, TargetMPC, TEXT("DriftAndFoamParams"),
 			FLinearColor(DriftMix, RimMeters * 100.0f, WindSettings.PatchSizeMeters * 100.0f, FoamGain));
+		UKismetMaterialLibrary::SetVectorParameterValue(
+			World, TargetMPC, TEXT("SunDirection"),
+			FLinearColor(float(SunDir.X), float(SunDir.Y), float(SunDir.Z), 0.0f));
+		UKismetMaterialLibrary::SetVectorParameterValue(
+			World, TargetMPC, TEXT("SunRadiance"), SunRadiance);
 	}
 
-	auto BindToMID = [this](UMaterialInstanceDynamic* MID)
+	// Baked once per process the first time any simulation pushes its parameters (blocks well under a second).
+	USwashFoamTextureSubsystem* FoamTextures = USwashFoamTextureSubsystem::Get();
+	if (FoamTextures && !FoamTextures->EnsureBaked())
+	{
+		FoamTextures = nullptr;
+	}
+
+	auto BindToMID = [this, FoamTextures](UMaterialInstanceDynamic* MID)
 	{
 		if (!MID)
 		{
 			return;
+		}
+		if (FoamTextures)
+		{
+			MID->SetTextureParameterValue(TEXT("SwashFoamLaceTex"), FoamTextures->Lace);
+			MID->SetTextureParameterValue(TEXT("SwashFoamRaftTex"), FoamTextures->Raft);
+			MID->SetTextureParameterValue(TEXT("SwashFoamDomeTex"), FoamTextures->Dome);
+			MID->SetTextureParameterValue(TEXT("SwashFoamResponseTex"), FoamTextures->Response);
 		}
 		if (SurfaceRT) { MID->SetTextureParameterValue(TEXT("SwashSurfaceTex"), SurfaceRT); }
 		if (FoamRT) { MID->SetTextureParameterValue(TEXT("SwashFoamTex"), FoamRT); }

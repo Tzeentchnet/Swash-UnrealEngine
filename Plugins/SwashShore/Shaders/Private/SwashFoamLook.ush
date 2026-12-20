@@ -1,0 +1,1213 @@
+// Foam look, translated from Zicore/swash src/shaders/foam.wgsl (339d120, MIT).
+//
+// Turns the simulated foam density (cells of a few centimetres) into visible foam at millimetre scale.
+// Pure functions, no bindings: textures come from the baked T_SwashFoam* assets (SwashFoamBake.usf).
+// Included by the bake and by M_SwashOcean's shading Custom node (IncludeFilePaths).
+//
+// Idea: one continuous field T, the local foam thickness, decides everything.
+//   T <= 0        no foam
+//   0 .. 0.5      single bubbles, clusters, then a closed raft (each bubble has its own threshold);
+//                 on thin foam a bubble is a clear dome with a bright crescent towards the sun
+//   0.25 .. 0.95  fine foam fills the gaps: first a veil, then white; up close single small bubbles
+//                 of 1 to 2.6 mm (foam_froth), first scattered beads, then a closed grainy sheet
+//   > 0.6         the fine foam walls the bubbles in: they open into dark pits; closed white cover
+//                 growing into mounds, with sparse large bubbles of 9 to 33 mm standing out
+// T is the density compared with a baked lace pattern that moves with the water. Both drift
+// phases are blended inside that pattern, before anything is compared, so a phase change never
+// shows as a cross-fade.
+//
+// Conventions kept from upstream so the translation stays line for line:
+//   - "xz" is the horizontal plane and y is up. In Unreal, xz = world (X, Y) in metres and y = world Z.
+//     SwashFoamShade() at the bottom converts at the boundary.
+//   - WGSL mat2x2f(c0, c1) is column-major. FoamMat2 keeps the two columns explicitly:
+//     WGSL `M * v` is foam_mul(M, v), `v * M` is foam_vmul(v, M), M[0] is M.c0.
+//   - WGSL zero-initialises `var s: S;`. Every such struct here starts as (S)0.
+
+#pragma once
+
+// ------------------------------------------------------------------ 2x2 matrices
+
+struct FoamMat2
+{
+	float2 c0;
+	float2 c1;
+};
+
+FoamMat2 foam_mat2(float2 c0, float2 c1)
+{
+	FoamMat2 m;
+	m.c0 = c0;
+	m.c1 = c1;
+	return m;
+}
+
+float2 foam_mul(FoamMat2 m, float2 v) { return m.c0 * v.x + m.c1 * v.y; }
+float2 foam_vmul(float2 v, FoamMat2 m) { return float2(dot(v, m.c0), dot(v, m.c1)); }
+FoamMat2 foam_scale(FoamMat2 m, float s) { return foam_mat2(m.c0 * s, m.c1 * s); }
+
+// ------------------------------------------------------------------ constants
+
+static const float foam_RAFT_TILE = 0.78f;
+static const float foam_DOME_TILE = 1.4f;
+static const float foam_LACE_TILE = 6.4f;
+
+/** Range of T and of its spread inside a pixel that the response table covers. */
+static const float foam_T_MIN = -0.6f;
+static const float foam_T_MAX = 3.4f;
+static const float foam_SPREAD_MAX = 0.8f;
+
+/** Height of a foam ridge, and of the lumps in thick foam per unit of the lace field, in metres. */
+static const float foam_RIDGE = 0.040f;
+static const float foam_LUMP = 0.0125f;
+/** Height of the largest raft bubble and mean diameter of the raft bubbles, in metres. */
+static const float foam_RAFT_HEIGHT = 0.0027f;
+static const float foam_RAFT_BUBBLE = 0.0053f;
+/** The lace once more at a smaller scale: how much smaller, its share of the thickness, its share of the relief. */
+static const float foam_CRUMB_SCALE = 4.5f;
+static const float foam_CRUMB = 0.46f;
+static const float foam_CRUMB_RELIEF = 0.22f;
+/** Speed of the overturning surface relative to the speed of the bore, and lifetime in seconds. */
+static const float foam_TURN_SPEED = 1.22f;
+static const float foam_TURN_PERIOD = 0.40f;
+
+float foam_turn_share(float intensity) { return smoothstep(0.025f, 0.58f, intensity); }
+/** Footprint scale for the small bubbles, below 1 = crisper. Temporal anti-aliasing cleans up the rest. */
+static const float foam_SHARP = 0.55f;
+/** Large bubbles are spheres whose middle lies this far below the surface, in radii of the circle where they meet the foam. */
+static const float foam_DOME_SINK = 0.25f;
+static const float foam_DOME_R2 = 1.0f + 0.25f * 0.25f;
+/** Share of the area that large bubbles would cover if all candidates were shown, measured on the baked texture. */
+static const float foam_DOME_COVER = 0.34f;
+/**
+ * The fine foam itself, once its bubbles are larger than a pixel: the raft texture once more, this much
+ * smaller (bubbles of 1.0 to 2.6 mm, mean diameter foam_FROTH_BUBBLE) and turned against the raft, so the
+ * two never line up. Further away it is the share foam_fine() of the response table, as before.
+ */
+static const float foam_FROTH_SCALE = 0.3f;
+static const float foam_FROTH_BUBBLE = 0.0016f;
+/** WGSL mat2x2f(0.8, 0.6, -0.6, 0.8): columns (0.8, 0.6) and (-0.6, 0.8). */
+FoamMat2 foam_FROTH_TURN() { return foam_mat2(float2(0.8f, 0.6f), float2(-0.6f, 0.8f)); }
+/** Share of the small bubbles that open into tiny dark pits in closed foam. */
+static const float foam_FROTH_PITS = 0.12f;
+
+struct FoamInput
+{
+	float2 xz;           // world position, metres
+	float2 posA;         // material coordinates of both drift phases, metres
+	float2 posB;
+	FoamMat2 jacA;       // d pos / d xz, columns are d/dx and d/dz
+	FoamMat2 jacB;
+	float weightB;       // 0 = only A, 1 = only B
+	float density;       // bulk amount per cell, from 0 (bare) to 2 (thick and fresh)
+	float2 densitySlope; // d density / d xz, per metre
+	float3 roller;       // velocity of the breaking front in m/s, local intensity
+	float depth;         // water depth, metres
+	float2 dx;           // world xz covered by one pixel step to the right and down
+	float2 dy;
+	float3 sun;          // unit vector towards the sun
+	float3 view;         // unit vector towards the eye
+	float time;
+	float detail;        // (port) 0 skips glints and self-shadowing, for far pixels
+};
+
+struct FoamSurface
+{
+	float coverage;      // share of the pixel that hides the background
+	float white;         // parts of the coverage: fine white foam,
+	float film;          //   bubble walls,
+	float pit;           //   windows of bubbles that sit in thick foam
+	float dim;           //   shaded far side of single bubbles, nearly black
+	float height;        // metres above the water
+	float2 slope;        // d height / d xz of the white foam
+	float2 filmSlope;    // same for the bubble walls
+	float occlusion;     // share of the sky that reaches the surface
+	float shadow;        // share of the sun that reaches the surface (self shadowing only)
+	float thickness;     // the field T
+	float gloss;         // radius of curvature of the visible film over the pixel size, 0 = unresolved
+	float crease;        // light the fine foam keeps in the creases between its own bubbles, mean 1
+	float froth;         // share of the white that is resolved small bubbles, each with its own mirror image of the sun
+	float2 frothSlope;   // slope of their caps
+	float frothGloss;    // their radius of curvature over the pixel size
+	float sparkle;       // sun glints of bubbles smaller than a pixel: radiance over sun irradiance and film reflectance
+	float3 tint;         // thin-film colour of the films of large bubbles, mean 1
+	float mirror;        // share of clear film on large bubbles, which mirrors the sky
+};
+
+// ------------------------------------------------------------------ small helpers
+
+float foam_hash21(float2 p)
+{
+	float3 q = frac(float3(p.xyx) * float3(0.1031f, 0.1030f, 0.0973f));
+	float3 r = q + dot(q, q.yzx + 33.33f);
+	return frac((r.x + r.y) * r.z);
+}
+
+/** Spherical cap over the unit circle that stands 0.62 radii high: 1 in the middle, 0 at the edge. */
+float foam_cap(float rho)
+{
+	return max(sqrt(max(1.2455f - rho * rho, 0.0f)) - 0.496f, 0.0f) / 0.62f;
+}
+
+/** Steepness of that cap. */
+float foam_cap_slope(float rho)
+{
+	float r = min(rho, 1.0f);
+	return r / sqrt(1.2455f - r * r);
+}
+
+/** Slow bend of the material coordinates, so the lace tile never lines up with itself. */
+float2 foam_warp(float2 p)
+{
+	float2 a = sin(p.yx * float2(0.83f, 0.71f) + float2(1.3f, 4.1f));
+	float2 b = sin(p.yx * float2(0.37f, 0.43f) + a * 0.8f + float2(2.7f, 0.4f));
+	return float2(a.x * 0.13f + b.x * 0.34f, a.y * 0.15f + b.y * 0.31f);
+}
+
+/**
+ * Phase weight at a place. Patches switch one after the other, spread evenly over the half period, so
+ * the beach never changes its pattern in step. Where one phase is drawn out much further than the
+ * other, the less stretched one takes over earlier, but within half of the spread only: sheared foam
+ * does not switch all at once either. Every switch takes 0.4 of the half period and is over a little
+ * before the next reset, so the phase that starts anew has no weight in that frame at any frame rate.
+ */
+float foam_phase_weight(float weightB, float2 xz, float ratioA, float ratioB)
+{
+	float s = 0.5f * (sin(xz.x * 5.1f + 2.0f * sin(xz.y * 2.3f)) + sin(xz.y * 4.3f + 2.0f * sin(xz.x * 1.9f + 1.7f)));
+	// Two waves add up to values near zero more often than to the extremes; this evens them out over 0..1.
+	float n = 0.5f + 0.5f * s * (1.5f - 0.5f * s * s);
+	float lean = log2(ratioB / ratioA);
+	float start = 0.04f + 0.52f * lerp(n, lean > 0.0f ? 1.0f : 0.0f, 0.5f * smoothstep(0.5f, 2.0f, abs(lean)));
+	return smoothstep(0.0f, 1.0f, clamp((weightB - start) / 0.4f, 0.0f, 1.0f));
+}
+
+// ------------------------------------------------------------------ density to thickness
+// T = mean(D) - spread(D) * G. The lace rank G is approximately normal. A pixel that
+// covers many holes can therefore recover their mean response from just two moments.
+struct FoamProfile
+{
+	float mean;
+	float spread;
+	float2 slope; // derivatives of mean and spread with respect to the simulated density
+};
+
+// Bubbles pile up along cell walls and at junctions. More foam increases the variation
+// in thickness as well as the mean, so even a rich raft has thin windows between its
+// white mounds. As the raft drains, the same openings widen through the thinner links.
+FoamProfile foam_profile(float D, float lacing)
+{
+	float d = max(D, 1e-4f);
+	float k = 1.0f / (1.0f + 0.22f * d);
+	float amount = d * k;
+	FoamProfile o;
+	o.mean = 1.25f * amount - 0.12f + 0.3f * log(d / (d + 0.15f));
+	o.spread = 0.28f + 0.32f * amount * lacing;
+	o.slope = float2(1.25f * k * k + 0.045f / (d * (d + 0.15f)), 0.32f * k * k * lacing);
+	return o;
+}
+
+float foam_lump(float D) { return foam_LUMP * smoothstep(0.35f, 1.5f, D); }
+
+/** Height of the white foam from its thickness and the lace value G. */
+float foam_relief(float T, float G, float lump)
+{
+	float t = max(T - 0.3f, 0.0f);
+	return foam_RIDGE * t * t / (0.25f + t * (0.6f + t)) - lump * G;
+}
+
+/** d height / d T of the first part. */
+float foam_relief_slope(float T)
+{
+	float t = max(T - 0.3f, 0.0f);
+	float q = 0.25f + t * (0.6f + t);
+	return foam_RIDGE * t * (0.5f + 0.6f * t) / (q * q);
+}
+
+// ------------------------------------------------------------------ millimetre scale
+
+struct FoamMicro
+{
+	float white;
+	float film;
+	float pit;
+	float dim;
+	float edge;          // 0 = top .. 1 = foot of the visible dome
+	float crumb;         // 1 = a lump of fine foam instead of an open bubble
+};
+
+/**
+ * Share of raft bubbles that are visible at thickness T: more and more until the raft closes, then
+ * some drown in fine foam. patch01 (0..1) makes some areas of thick foam more pitted than others.
+ */
+float foam_alive(float T, float patch01)
+{
+	return smoothstep(0.0f, 0.5f, T) * lerp(1.0f, lerp(0.45f, 1.0f, patch01), smoothstep(0.55f, 1.15f, T));
+}
+
+/**
+ * Level of the fine foam around a raft bubble, 1 = the bubble's top. Above it the bubble shows as a
+ * smaller dome, in closed foam as the opening of a cavity whose size follows the bubble.
+ */
+float foam_level(float T)
+{
+	return 0.58f * smoothstep(0.15f, 1.15f, T) + 0.16f * smoothstep(1.2f, 2.6f, T);
+}
+
+/** Area occupied by fine foam. Up close foam_froth resolves it into its own bubbles. */
+float foam_fine(float T) { return smoothstep(0.25f, 0.95f, T); }
+
+// A single layer can cover a cell and still let the water show through. Approximate
+// diffuse reflectance by the two-flux law tau / (1 + tau). Measure thickness from the first
+// fine bubbles and normalise to the calibrated white of a thick mound at five scattering lengths.
+float foam_scatter(float T)
+{
+	float tau = 3.2f * max(T - 0.25f, 0.0f);
+	return min(1.0f, 1.2f * tau / (1.0f + tau));
+}
+
+/** 1 where the fine foam is thick enough to wall a bubble in: its window then opens into a dark cavity. Never above foam_fine. */
+float foam_closed(float T)
+{
+	float f = foam_fine(T);
+	return f * smoothstep(0.4f, 0.8f, f);
+}
+
+/**
+ * Optics of one small bubble: share of lit film (x), open window (y) and shade (z). Whatever is left
+ * of 1 is the fine foam of a cavity wall in plain light.
+ * edge: 0 = middle .. 1 = outline, side: +1 towards the sun .. -1 away from it, solid: 1 = sits in closed foam,
+ * aa: size of a pixel in bubble radii.
+ */
+float3 foam_bubble(float edge, float side, float solid, float aa)
+{
+	// On thin foam a bubble is a clear dome: a faint veil, and a bright crescent where the film near the
+	// outline faces the sun. The crescent is the disc minus a smaller one shifted away from the sun,
+	// thickest towards the sun, gone on the far side, where a grey line remains.
+	float moon = edge * edge + 0.5f * edge * side - 0.5775f;
+	float k = 0.07f + aa;
+	float film0 = 0.03f + 0.97f * smoothstep(0.03f - k, 0.03f + k, moon);
+	float shade0 = smoothstep(0.85f, 0.97f, edge) * (1.0f - smoothstep(-0.4f, 0.3f, side)) * 0.5f;
+	// In closed foam the window opens into a cavity: a dark core that fades into its walls, the far
+	// wall a little lit by the sun and the near one in shade (foam_surface turns the normal over).
+	float toward = smoothstep(-0.5f, 0.5f, side);
+	float wall = smoothstep(0.45f, 0.80f, edge) * (1.0f - smoothstep(0.85f, 1.0f, edge));
+	float film1 = wall * (1.0f - toward) * 0.45f;
+	float shade1 = wall * toward * 0.45f;
+	float core = 1.0f - smoothstep(0.30f, 0.95f, edge);
+	return float3(lerp(film0, film1, solid), lerp(1.0f - film0 - shade0, core, solid), lerp(shade0, shade1, solid));
+}
+
+/**
+ * The same for a large bubble, fitted to large bubbles on a real beach. Sum <= 1, the rest shows what lies
+ * behind. Seen across, from the sun to the far side: a crescent as bright as the foam, a grey window,
+ * a dark core, and in thick foam a light far rim where the light that went through the bubble lands.
+ */
+float3 foam_bubble_large(float edge, float side, float solid)
+{
+	float s = side * edge;
+	// Where the film is clear the lit foam below shows: the far rim, and in thick foam the floor below the sun side.
+	float clear = solid * (0.9f * smoothstep(0.5f, 0.95f, -s) + 0.35f * smoothstep(-0.2f, 0.4f, s) * (1.0f - smoothstep(0.7f, 0.95f, s)));
+	float rim = smoothstep(0.75f, 1.0f, edge) * (1.0f - solid);
+	float wall = lerp(lerp(0.16f, 0.05f, solid) + 0.22f * rim, 0.92f, smoothstep(lerp(0.52f, 0.42f, solid), 0.86f, s));
+	float lee = lerp(0.20f, 0.60f, solid) * (1.0f - smoothstep(-0.42f, 0.10f, s));
+	return float3(wall * (1.0f - lee), (1.0f - wall) * (1.0f - lee), lee) * (1.0f - clear);
+}
+
+/** In closed foam about a third of the small bubbles are covered by fine foam and show as a crumb. 1 = covered. */
+float foam_covered(float order) { return smoothstep(0.35f, 0.75f, sin(order * 173.0f)); }
+
+/**
+ * One small bubble against the fine foam around it.
+ * h is its height at this point, top the height of its middle, side is +1 towards a low sun and
+ * -1 away from it, order its pop order, blur is 0 (resolved) .. 1 (smaller than a pixel),
+ * aa the size of a pixel in bubble radii.
+ */
+FoamMicro foam_micro(float h, float top, float T, float side, float order, float blur, float aa)
+{
+	FoamMicro o = (FoamMicro)0;
+	float level = foam_level(T);
+	float fine = foam_fine(T);
+	float w = 0.05f + 0.3f * blur;
+	float a = 0.3f * aa;
+	// Height on the bubble's own cap, 1 = its top. A popping bubble shrinks through the second factor.
+	float c = h / max(top, 1e-4f);
+	// The outline itself carries the crescent, so it may only fade over the last sliver.
+	// Softened by the pixel size evenly to both sides, so the bubble keeps its area at every distance.
+	float bump = smoothstep(level - w * 0.4f - a, level + w + a, c) * smoothstep(0.0f, 0.025f + 0.2f * blur, h);
+	// What stands out of the fine foam is a smaller dome of the same roundness.
+	o.edge = sqrt(1.0f - clamp((c - level) / max(1.0f - level, 0.05f), 0.0f, 1.0f));
+	float covered = foam_covered(order) * smoothstep(0.75f, 1.0f, fine);
+	float open = bump * (1.0f - covered);
+	o.crumb = bump * covered;
+	float closed = foam_closed(T);
+	float3 part = foam_bubble(o.edge, side, closed, aa);
+	o.film = open * part.x;
+	o.dim = open * part.z;
+	o.pit = open * part.y * closed;
+	// Apply this before the response bake averages unresolved bubbles and holes.
+	o.white = (fine * (1.0f - o.film - o.dim) - o.pit) * foam_scatter(T);
+	return o;
+}
+
+/** What the flow did to the material around a point. */
+struct FoamStrain
+{
+	float big;           // strongest compression, 1 = undistorted
+	float ratio;         // longest over shortest axis
+	FoamMat2 back;       // material offset -> world offset, shortest axis keeps its length
+};
+
+FoamStrain foam_strain(FoamMat2 jac)
+{
+	FoamStrain o = (FoamStrain)0;
+	float det = jac.c0.x * jac.c1.y - jac.c1.x * jac.c0.y;
+	float sum = dot(jac.c0, jac.c0) + dot(jac.c1, jac.c1);
+	float root = sqrt(max(sum * sum - 4.0f * det * det, 0.0f));
+	o.big = sqrt(max(0.5f * (sum + root), 1e-4f));
+	o.ratio = o.big / max(sqrt(max(0.5f * (sum - root), 0.0f)), 0.05f * o.big);
+	float k = (det >= 0.0f ? 1.0f : -1.0f) / max(abs(det), 0.05f * o.big * o.big) * o.big;
+	o.back = foam_mat2(float2(jac.c1.y, -jac.c0.y) * k, float2(-jac.c1.x, jac.c0.x) * k);
+	return o;
+}
+
+/** One drift phase at one point, prepared for the bubble textures. */
+struct FoamPhase
+{
+	float2 pos;          // position in the bubble pattern, metres
+	float2 gx;           // pixel footprint in the bubble pattern
+	float2 gy;
+	float w;
+	float roundK;        // how far a small bubble is pulled back into shape (upstream: round)
+	float size;          // world size of a bubble over its baked size
+	FoamMat2 back;
+	FoamMat2 fwd;        // world offset -> offset in the bubble pattern
+	float seam;          // 0 at the border between two copies of the pattern, where a large bubble would be cut
+	float same;          // 1 = the other phase has its bubbles in the same places
+};
+
+FoamPhase foam_phase(float2 pos, FoamMat2 jac, FoamStrain st, float w, float apart, FoamInput i)
+{
+	FoamPhase p = (FoamPhase)0;
+	p.w = w;
+	p.same = 1.0f - smoothstep(0.0005f, 0.005f, apart);
+	p.back = st.back;
+	// Compressed foam packs more bubbles of the same size, so switch to a coarser copy of the pattern.
+	// Steps of a factor 1.41; the border between two steps wanders, so it never shows as a line.
+	float wobble = 0.3f * sin(i.xz.x * 9.0f + 2.0f * sin(i.xz.y * 7.0f));
+	float level = 2.0f * log2(st.big) + 0.5f + wobble;
+	float octave = exp2(0.5f * floor(clamp(level, -3.0f, 9.0f)));
+	p.seam = smoothstep(0.03f, 0.16f, 0.5f - abs(frac(level) - 0.5f));
+	p.pos = pos / octave + (octave - 1.0f) * float2(0.37f, 0.61f);
+	p.fwd = foam_scale(jac, 1.0f / octave);
+	p.gx = foam_mul(p.fwd, i.dx);
+	p.gy = foam_mul(p.fwd, i.dy);
+	p.size = min(octave / st.big, 1.25f);
+	// Stretched foam opens gaps between bubbles; the bubbles themselves stay nearly round.
+	float r2 = st.ratio * st.ratio;
+	p.roundK = (max(1.0f, r2 / 1.7f) - 1.0f) / max(r2 - 1.0f, 1e-3f);
+	return p;
+}
+
+/** Position inside a bubble in world orientation: xy on the unit circle, z = distance from the middle. */
+float3 foam_inside(FoamPhase p, float2 m, float roundK)
+{
+	float2 v = foam_mul(p.back, m);
+	float l2 = dot(v, v);
+	float m2 = dot(m, m);
+	float rho = sqrt(m2 + roundK * max(l2 - m2, 0.0f));
+	return float3(v * (rho / max(sqrt(l2), 1e-4f)), rho);
+}
+
+/** Share of the bubbles of one phase so that both phases together keep the number constant. */
+float foam_share(float alive, float w, float same) { return alive * lerp(pow(w, lerp(1.0f, 0.6f, alive)), 1.0f, same); }
+
+struct FoamRaft
+{
+	float h;
+	float top;
+	float2 d;
+	float buried;
+	float order;
+};
+
+FoamRaft foam_raft(Texture2D tex, SamplerState smp, FoamPhase p, float alive, float soft)
+{
+	float4 t = tex.SampleGrad(smp, p.pos / foam_RAFT_TILE, p.gx * foam_SHARP / foam_RAFT_TILE, p.gy * foam_SHARP / foam_RAFT_TILE);
+	float2 m = t.yz * 2.0f - 1.0f;
+	float3 v = foam_inside(p, m, p.roundK);
+	FoamRaft o = (FoamRaft)0;
+	// A popping bubble is gone within a fraction of a second.
+	float e = smoothstep(-soft, soft, foam_share(alive, p.w, p.same) * (1.0f + 2.0f * soft) - soft - t.w);
+	float cap = foam_cap(v.z);
+	float top = t.x / max(foam_cap(length(m)), 0.08f);
+	o.top = top * e;
+	o.h = min(top * cap, top) * e;
+	o.d = v.xy / max(v.z, 0.05f);
+	o.buried = top * foam_cap_slope(v.z);
+	o.order = t.w;
+	return o;
+}
+
+struct FoamFroth
+{
+	float cover;         // 1 = fine foam stands here, 0 = open water or the bubble behind shows
+	float pit;           // part of the cover that is the dark window of an open small bubble
+	float2 d;            // direction from the middle of the small bubble, world orientation
+	float tilt;          // steepness of its dome
+	float tiltSun;       // the same as the mirror sees it: the bead's own cap, not softened by the pixel
+	float crease;        // 1 in the crease between two small bubbles, 0 on top of one
+};
+
+/**
+ * Fine foam of one phase at millimetre scale. `share` of its bubbles stand, in the order the raft texture
+ * gives them, so on average the cover is foam_fine() and nothing changes from afar. Few bubbles stand
+ * alone as round beads, many close up into a sheet whose creases are the liquid between them.
+ * aa: size of a pixel in small-bubble radii.
+ */
+FoamFroth foam_froth(Texture2D tex, SamplerState smp, FoamPhase p, float share, float closed, float aa, float soft)
+{
+	FoamMat2 turn = foam_FROTH_TURN();
+	float k = foam_SHARP / (foam_RAFT_TILE * foam_FROTH_SCALE);
+	float4 t = tex.SampleGrad(smp, foam_mul(turn, p.pos) / (foam_RAFT_TILE * foam_FROTH_SCALE) + float2(0.29f, 0.53f),
+		foam_mul(turn, p.gx) * k, foam_mul(turn, p.gy) * k);
+	// Back from the turned texture to the pattern (v * M is the transpose).
+	float2 m = foam_vmul(t.yz * 2.0f - 1.0f, turn);
+	float rho = length(m);
+	FoamFroth o = (FoamFroth)0;
+	float e = smoothstep(-soft, soft, share * (1.0f + 2.0f * soft) - soft - t.w);
+	float bead = smoothstep(0.0f, 0.06f + 0.25f * aa, t.x);
+	o.cover = e * max(bead, smoothstep(0.45f, 0.9f, share));
+	float3 v = foam_inside(p, m, 1.0f);
+	o.d = v.xy / max(v.z, 0.05f);
+	o.tilt = foam_cap_slope(rho) * bead;
+	o.tiltSun = foam_cap_slope(rho) * step(1e-4f, t.x);
+	o.crease = smoothstep(0.7f, 1.0f, rho);
+	// In closed foam some small bubbles have lost their cap of fine foam: a tiny dark window.
+	float open = 1.0f - smoothstep(foam_FROTH_PITS - 0.03f, foam_FROTH_PITS, frac(t.w * 61.0f));
+	o.pit = closed * open * (1.0f - smoothstep(0.45f - 0.3f * aa, 0.7f + 0.3f * aa, rho));
+	return o;
+}
+
+struct FoamDome
+{
+	float2 d;            // offset from the middle, unit circle = foot of the dome
+	float radius;        // world metres
+	float inside;        // share of the pixel covered by the dome
+	float3 n;            // normal where the view ray meets it
+	float h;             // height of that point in radii
+	float seed;          // 0..1, one value per bubble
+};
+
+/**
+ * Nearest large bubble of one phase. `share` of the candidates is shown, a different choice per tile.
+ * The texture only tells where the bubble stands; the view ray is then cut with the real sphere,
+ * so bubbles stand up from the surface when seen from the side.
+ */
+FoamDome foam_dome(Texture2D tex, SamplerState smp, FoamPhase p, float share, FoamInput i)
+{
+	// Seen from the side a bubble hides the foam behind it, where the texture already points to its
+	// neighbour. Look up a little closer to the eye, about the middle of the area it hides.
+	float2 lift = 0.0032f * max(0.8f * length(i.view.xz) / max(i.view.y, 0.16f) - 1.0f, 0.0f) * normalize(i.view.xz + 1e-5f);
+	float2 uv = (p.pos + foam_mul(p.fwd, lift)) / foam_DOME_TILE;
+	float4 t = tex.SampleGrad(smp, uv, p.gx / foam_DOME_TILE, p.gy / foam_DOME_TILE);
+	FoamDome o = (FoamDome)0;
+	// Large bubbles form by merging: they grow for a few seconds and then burst.
+	float luck = frac(t.w + foam_hash21(floor(uv) + 17.0f) - i.time * 0.015f);
+	float grown = clamp((share - luck) * 16.0f, 0.0f, 1.0f);
+	if (grown <= 0.0f || t.z < -20.0f) { return o; }
+	float r = max(t.z + length(t.xy), 0.5f);
+	float size = lerp(0.45f, 1.0f, sqrt(grown));
+	o.radius = r * size * p.size * 0.001f;
+	o.seed = frac(t.w * 37.0f + foam_hash21(floor(uv) + 5.0f));
+	o.d = foam_inside(p, t.xy / r, 1.0f).xy / size - lift / o.radius;
+	// Cut the view ray with the sphere (unit = radius of the foot circle).
+	float3 foot = float3(o.d.x, foam_DOME_SINK, o.d.y);
+	float b = dot(foot, i.view);
+	float off = dot(foot, foot) - b * b;
+	float s = sqrt(max(foam_DOME_R2 - off, 0.0f)) - b;
+	float wide = 0.6f * length(i.dx) / o.radius;
+	float rim = smoothstep(-wide, wide, sqrt(foam_DOME_R2) - sqrt(off));
+	float longW = 0.6f * sqrt(length(i.dx) * length(i.dy)) / o.radius;
+	// Behind its middle the outline of the sphere counts, in front of it the circle where it meets the foam.
+	// The new dome starts submerged. Reveal it continuously as the surrounding film drains.
+	o.inside = (b < 0.0f ? rim : smoothstep(-longW, longW, 1.0f - length(o.d))) * smoothstep(0.0f, 0.35f, grown);
+	float3 q = foot + i.view * max(s, 0.0f);
+	o.n = normalize(float3(q.x, max(q.y, 0.25f), q.z));
+	o.h = max(q.y - foam_DOME_SINK, 0.0f);
+	return o;
+}
+
+// ------------------------------------------------------------------ glints
+// Every bubble on top of the foam is a curved water film, a small convex mirror. A sphere of radius R mirrors the
+// sun with the same intensity R^2 / 4 * reflectance * irradiance into every direction, from the one point whose
+// normal is the half vector. So each bubble carries one tiny image of the sun, and densely packed bubbles of any
+// size add up to the same mean sheen; what the size changes is how sparse and how bright the single points are.
+// Resolved bubbles get their spot where it is (foam_spot); smaller ones are counted per pixel footprint
+// (foam_glitter), with the statistics of the real count, as in glint rendering (Zirr & Kaplanyan 2016,
+// Deliot & Belcour 2023), here for spheres, whose number is known, instead of flakes.
+
+/** Width of a glint cell in pixels. */
+static const float foam_GLINT_CELL = 6.0f;
+/** How often a glint of the unresolved foam lives and fades, per second. */
+static const float foam_GLINT_RATE = 0.5f;
+
+/** Shape of a mirror image of the sun on the picture, per pixel at r2 square pixels from its middle, integral 1. */
+float foam_glare(float r2)
+{
+	return 0.55f * exp(-r2 / 0.605f) / 1.9007f + 0.45f * exp(-r2 / 3.92f) / 12.315f;
+}
+
+/** Mean diameter of the large bubbles in the dome texture, metres. */
+static const float foam_DOME_BUBBLE = 0.018f;
+
+/** Reflectance of a water film in air, both faces, for the cosine of the angle of incidence. */
+float foam_film_fresnel(float c)
+{
+	float f = 0.02f + 0.98f * pow(1.0f - clamp(c, 0.0f, 1.0f), 5.0f);
+	return 2.0f * f / (1.0f + f);
+}
+
+/**
+ * Mirror image of the sun in a resolved curved film, per unit of reflectance and sun irradiance.
+ * n: normal of the film, h: half vector, gloss: radius of curvature over the pixel size.
+ */
+float foam_spot(float3 n, float3 h, float gloss, float mu)
+{
+	float2 off = gloss * (n.xz / max(n.y, 0.2f) - h.xz / max(h.y, 0.2f)) * n.y;
+	return 0.25f * min(gloss * gloss, 400.0f) * foam_glare(dot(off, off)) / mu;
+}
+
+/** Colour of a film `thick` micrometres thin at incidence cosine c, mean 1. */
+float3 foam_iridescence(float thick, float c)
+{
+	float ct = sqrt(1.0f - (1.0f - c * c) / 1.769f);
+	float3 phase = 6.2832f * 2.66f * thick * ct / float3(0.65f, 0.53f, 0.45f);
+	float3 fade = exp(-0.5f * (phase * 0.08f) * (phase * 0.08f));
+	return 1.0f - 0.75f * cos(phase) * fade;
+}
+
+float2 foam_pcg2(uint2 v)
+{
+	uint2 q = v * 1664525u + 1013904223u;
+	q.x += q.y * 1664525u;
+	q.y += q.x * 1664525u;
+	q = q ^ (q >> 16u);
+	q.x += q.y * 1664525u;
+	q.y += q.x * 1664525u;
+	q = q ^ (q >> 16u);
+	return float2(q) * (1.0f / 4294967296.0f);
+}
+
+/** A draw from the Poisson law of mean `lambda` for the uniform u; a normal law (logistic, same spread) for large means. */
+float foam_poisson(float lambda, float u)
+{
+	if (lambda > 10.0f) { return max(lambda + sqrt(lambda) * 0.5513f * log(max(u, 1e-6f) / max(1.0f - u, 1e-6f)), 0.0f); }
+	float p = exp(-lambda);
+	float cdf = p;
+	float k = 0.0f;
+	for (int j = 0; j < 24; j++)
+	{
+		if (u <= cdf) { break; }
+		k += 1.0f;
+		p *= lambda / k;
+		cdf += p;
+	}
+	return k;
+}
+
+/**
+ * Glints of one kind of mirror smaller than a pixel, as a draw over their mean (mean 1). `odds` is the expected number
+ * of glints per area size^2 of the pattern. A cell of foam_GLINT_CELL pixel footprints holds a Poisson number of
+ * them, drawn from a hash of the cell, so they ride on the foam.
+ * pos, gx, gy: position and pixel footprint in the pattern.
+ */
+float foam_glitter(float2 pos, float2 gx, float2 gy, float size, float odds, float2 hs, float bin, uint seed, float time)
+{
+	if (odds <= 0.0f) { return 0.0f; }
+	float footprint = sqrt(max(abs(gx.x * gy.y - gx.y * gy.x), 1e-14f));
+	float l = max(log2(foam_GLINT_CELL * footprint / size), 0.0f);
+	float base = floor(l);
+	float sum = 0.0f;
+	for (int j = 0; j < 2; j++)
+	{
+		float w = (j == 1) ? frac(l) : 1.0f - frac(l);
+		if (w <= 0.0f) { continue; }
+		float level = base + float(j);
+		float cell = size * exp2(level);
+		float2 at = pos / cell;
+		uint2 id = asuint(int2(floor(at))) ^ uint2(seed * 0x9e3779b9u, uint(level) * 0x85ebca6bu);
+		float2 r = foam_pcg2(id);
+		uint2 key = uint2(0u, 0u);
+		float window = 1.0f;
+		if (bin > 0.0f)
+		{
+			float2 b = hs / bin + r;
+			key = asuint(int2(floor(b)));
+			float2 t = sin(3.14159f * frac(b));
+			window = 4.0f * t.x * t.x * t.y * t.y;
+		}
+		float life = time * foam_GLINT_RATE + r.y;
+		uint epoch = uint(floor(life));
+		float swell = sin(3.14159f * frac(life));
+		float2 q = foam_pcg2(id + key * uint2(0x68e31da4u, 0xb5297a4du) + uint2(epoch * 0x27d4eb2du, seed));
+		float lambda = odds * exp2(2.0f * level);
+		float k = foam_poisson(lambda, q.x);
+		if (k <= 0.0f) { continue; }
+		float2 middle = 0.3f + 0.4f * foam_pcg2(uint2(q * 4294967040.0f) ^ uint2(0x2545f491u, 0x2545f491u)).xy;
+		float wide = cell / footprint;
+		float2 rr = (frac(at) - middle) * wide;
+		float dot1 = wide * wide * foam_glare(dot(rr, rr));
+		sum += w * k / lambda * 2.0f * swell * swell * window * lerp(1.0f, dot1, 1.0f / k);
+	}
+	return sum;
+}
+
+/** Share of the white foam whose top is a nearly flat film between bubbles, and how far those films tilt (GGX roughness). */
+static const float foam_FACETS = 0.35f;
+static const float foam_FACET_TILT = 0.45f;
+/** Width of a bin of half-vector slopes. */
+static const float foam_FACET_BIN = 0.1f;
+
+/** Sun glints of one drift phase, in units of film reflectance times sun irradiance over 4 cos(view). */
+float foam_glitters(FoamPhase q, float froth, float raft, float dome, float facets, float seen, float2 hs, float hc, float time)
+{
+	float g = seen * 0.345f * (froth * foam_glitter(q.pos, q.gx, q.gy, foam_FROTH_BUBBLE, froth / 0.9f, hs, 0.0f, 1u, time)
+		+ raft * foam_glitter(q.pos, q.gx, q.gy, foam_RAFT_BUBBLE, raft / 0.9f, hs, 0.0f, 2u, time)
+		+ dome * foam_glitter(q.pos, q.gx, q.gy, foam_DOME_BUBBLE, dome / 0.9f, hs, 0.0f, 3u, time));
+	if (facets > 0.0f)
+	{
+		float a2 = foam_FACET_TILT * foam_FACET_TILT;
+		float d = (hc * hc * (a2 - 1.0f) + 1.0f);
+		float D = a2 / (3.14159f * d * d);
+		float draw = foam_glitter(q.pos, q.gx, q.gy, foam_FROTH_BUBBLE, facets * D * foam_FACET_BIN * foam_FACET_BIN, hs, foam_FACET_BIN, 4u, time);
+		g += facets * D * draw;
+	}
+	return g;
+}
+
+// ------------------------------------------------------------------ surface
+
+struct FoamLace
+{
+	float G;
+	float coarse;        // G without the crumbs
+	float variance;
+	float2 slope;
+};
+
+/** Coarser copies of the lace for compressed foam: first copy (x), weight of the next one (y). */
+float2 foam_lace_octave(float big)
+{
+	float o = clamp(log2(big) - 0.65f, 0.0f, 4.0f);
+	return float2(floor(o), smoothstep(0.15f, 0.85f, frac(o)));
+}
+
+/**
+ * Adds one drift phase to the lace. Weights are squared sums, so any mix of phases and copies has
+ * the same spread as a single one and thresholds keep their meaning.
+ */
+void foam_lace_add(inout FoamLace o, Texture2D tex, SamplerState smp, float2 pos, FoamMat2 jac, float big, float w, FoamInput i)
+{
+	float2 oct = foam_lace_octave(big);
+	float split = 1.0f / sqrt(oct.y * oct.y + (1.0f - oct.y) * (1.0f - oct.y));
+	float crumb = w * foam_CRUMB * split;
+	float norm = w * sqrt(1.0f - foam_CRUMB * foam_CRUMB) * split;
+	float2 p = pos + foam_warp(pos);
+	for (int k = 0; k < 2; k++)
+	{
+		float share = (k == 1) ? oct.y : 1.0f - oct.y;
+		if (share <= 0.0f) { continue; }
+		float v = norm * share;
+		float f = exp2(-oct.x - float(k)) / foam_LACE_TILE;
+		float4 t = tex.SampleGrad(smp, p * f + float(k) * 0.37f + oct.x * 0.37f, foam_mul(jac, i.dx) * f, foam_mul(jac, i.dy) * f);
+		o.G += v * t.x;
+		o.coarse += v * t.x;
+		o.slope += v * foam_vmul(t.yz, jac) * f * foam_LACE_TILE;
+		o.variance += v * v * max(t.w - t.x * t.x, 0.0f);
+		// The crumbs follow the same coarser copies, so compressed foam keeps them at their size
+		// instead of fading to a smooth sheet.
+		float u = crumb * share;
+		float fc = f * foam_CRUMB_SCALE;
+		float4 c = tex.SampleGrad(smp, p * fc + 0.71f + (oct.x + float(k)) * 0.29f, foam_mul(jac, i.dx) * fc, foam_mul(jac, i.dy) * fc);
+		o.G += u * c.x;
+		o.slope += u * foam_CRUMB_RELIEF * foam_vmul(c.yz, jac) * fc * foam_LACE_TILE;
+		o.variance += u * u * max(c.w - c.x * c.x, 0.0f);
+	}
+}
+
+/** Lace value some way towards the sun, without the crumbs. */
+float foam_lace_tap(Texture2D tex, SamplerState smp, float2 pos, float2 offset, float big, float reach)
+{
+	float2 oct = foam_lace_octave(big);
+	float norm = sqrt((1.0f - foam_CRUMB * foam_CRUMB) / (oct.y * oct.y + (1.0f - oct.y) * (1.0f - oct.y)));
+	float2 p = pos + foam_warp(pos) + offset;
+	uint texW, texH;
+	tex.GetDimensions(texW, texH);
+	float texels = float(texW);
+	float G = 0.0f;
+	for (int k = 0; k < 2; k++)
+	{
+		float v = norm * ((k == 1) ? oct.y : 1.0f - oct.y);
+		if (v <= 0.0f) { continue; }
+		float o = oct.x + float(k);
+		float f = exp2(-o) / foam_LACE_TILE;
+		G += v * tex.SampleLevel(smp, p * f + o * 0.37f, log2(max(reach * big * f * texels, 1.0f))).x;
+	}
+	return G;
+}
+
+/** How much the lace resembles itself some metres away. Fitted to the baked texture. */
+float foam_likeness(float apart) { return exp(-pow(apart / 0.112f, 1.3f)); }
+
+// At the collision with the backwash the two currents can compress the drift
+// many times over. Bubbles made in the overturn haven't lived through that
+// strain. Give their smaller clusters a short history in the moving frame.
+// As the bore collapses the long-lived drifting pattern shows through again.
+static const float foam_TURN_SCALE = 2.4f;
+FoamMat2 foam_TURN_JAC() { return foam_mat2(float2(foam_TURN_SCALE, 0.0f), float2(0.0f, foam_TURN_SCALE)); }
+
+struct FoamTurn
+{
+	float2 a;
+	float2 b;
+	float2 weights;
+};
+
+// Trace to the centres of two overlapping time intervals. Each phase is
+// replaced only at zero weight, keeping travel and coordinates bounded.
+FoamTurn foam_turn(float2 p, float2 velocity, float time, float scale, float period)
+{
+	float t = time / period;
+	float a = frac(t) - 0.5f;
+	float b = frac(t + 0.5f) - 0.5f;
+	float w = smoothstep(0.0f, 0.5f, abs(a));
+	float2 travel = velocity * period;
+	FoamTurn o;
+	o.a = (p - a * travel) * scale + 31.0f * frac(floor(t) * 0.618034f);
+	o.b = (p - b * travel) * scale + 47.0f * frac(floor(t + 0.5f) * 0.414214f) + 71.0f;
+	o.weights = normalize(float2(1.0f - w, w));
+	return o;
+}
+
+/** Centimetre scale: both drift phases, the lace they carry and the thickness that follows from it. */
+struct FoamPattern
+{
+	FoamStrain A;
+	FoamStrain B;
+	float wA;            // weights of the phases, sum = 1
+	float wB;
+	float kA;            // share of each phase in the lace
+	float kB;
+	FoamTurn turn;
+	float apart;         // distance between the two phases in the pattern, metres
+	float ratio;
+	float calm;          // foam drawn into threads lies flat
+	float lacing;
+	FoamProfile profile;
+	float T;
+	FoamLace lace;
+};
+
+FoamPattern foam_pattern(Texture2D laceTex, SamplerState smp, FoamInput i)
+{
+	FoamPattern o = (FoamPattern)0;
+	o.A = foam_strain(i.jacA);
+	o.B = foam_strain(i.jacB);
+	o.wB = foam_phase_weight(i.weightB, i.xz, o.A.ratio, o.B.ratio);
+	o.apart = length(i.posA - i.posB);
+	if (o.apart < 0.0005f) { o.wB = 0.0f; }
+	o.wA = 1.0f - o.wB;
+	// In calm water both phases carry nearly the same pattern; the likeness keeps it from counting twice.
+	float correlation = foam_likeness(o.apart);
+	float norm = 1.0f / sqrt(o.wA * o.wA + o.wB * o.wB + 2.0f * correlation * o.wA * o.wB);
+	// Where the drift jumps across cells, transfer unresolved structure into the
+	// pixel variance. A compressed raft should keep the same average amount of water
+	// showing through as it had when its individual openings were visible.
+	o.kA = o.wA * norm * (1.0f - smoothstep(5.0f, 13.0f, o.A.big));
+	o.kB = o.wB * norm * (1.0f - smoothstep(5.0f, 13.0f, o.B.big));
+	FoamLace lace = (FoamLace)0;
+	lace.variance = max(1.0f - (o.kA * o.kA + o.kB * o.kB + 2.0f * correlation * o.kA * o.kB), 0.0f);
+	float turning = foam_turn_share(i.roller.z);
+	if (turning > 0.0f)
+	{
+		float2 shares = normalize(float2(1.0f - turning, turning));
+		o.kA *= shares.x;
+		o.kB *= shares.x;
+		lace.variance *= shares.x * shares.x;
+		o.turn = foam_turn(i.xz, i.roller.xy * foam_TURN_SPEED, i.time, foam_TURN_SCALE, foam_TURN_PERIOD);
+		o.turn.weights *= shares.y;
+		foam_lace_add(lace, laceTex, smp, o.turn.a, foam_TURN_JAC(), 1.0f, o.turn.weights.x, i);
+		foam_lace_add(lace, laceTex, smp, o.turn.b, foam_TURN_JAC(), 1.0f, o.turn.weights.y, i);
+	}
+	if (o.kA > 0.0f) { foam_lace_add(lace, laceTex, smp, i.posA, i.jacA, o.A.big, o.kA, i); }
+	if (o.kB > 0.0f) { foam_lace_add(lace, laceTex, smp, i.posB, i.jacB, o.B.big, o.kB, i); }
+	o.lace = lace;
+	o.ratio = lerp(o.A.ratio, o.B.ratio, o.wB);
+	// The smaller, fresh clusters have proportionally lower relief.
+	o.calm = lerp(1.0f / (1.0f + 0.4f * max(o.ratio - 2.0f, 0.0f)), 1.0f / foam_TURN_SCALE, turning);
+	// The last film drains between the clusters stranded on the sand.
+	o.lacing = lerp(1.12f, 1.0f, smoothstep(0.004f, 0.05f, i.depth));
+	o.profile = foam_profile(i.density, o.lacing);
+	o.T = o.profile.mean - o.profile.spread * lace.G;
+	return o;
+}
+
+/**
+ * Height of the foam above the water in metres, without single bubbles. Meant for displacing a mesh
+ * or tracing the surface: dx and dy of the input are then the distances between neighbouring points.
+ */
+float foam_height(Texture2D laceTex, SamplerState smp, FoamInput i)
+{
+	if (i.density < 0.1f) { return 0.0f; }
+	FoamPattern p = foam_pattern(laceTex, smp, i);
+	return max(foam_relief(p.T, p.lace.G, foam_lump(i.density)), 0.0f) * p.calm;
+}
+
+FoamSurface foam_surface(Texture2D laceTex, Texture2D raftTex, Texture2D domeTex, Texture2D responseTex, SamplerState smp, FoamInput i)
+{
+	FoamSurface o = (FoamSurface)0;
+	o.occlusion = 1.0f;
+	o.shadow = 1.0f;
+	o.crease = 1.0f;
+	o.tint = float3(1.0f, 1.0f, 1.0f);
+	if (i.density < 0.004f) { return o; }
+
+	// ---- centimetre scale: thickness and relief
+	FoamPattern p = foam_pattern(laceTex, smp, i);
+	float T = p.T;
+	float spread = p.profile.spread * sqrt(p.lace.variance);
+	o.thickness = T;
+	if (T + 3.0f * spread <= 0.0f) { return o; }
+	float lump = foam_lump(i.density);
+	o.height = foam_relief(T, p.lace.G, lump) * p.calm;
+	float2 by = p.profile.slope;
+	float2 gradT = (by.x - by.y * p.lace.G) * i.densitySlope - p.profile.spread * p.calm * p.lace.slope;
+	o.slope = gradT * foam_relief_slope(T) - lump * p.calm * p.lace.slope;
+
+	float wA = p.wA;
+	float wB = p.wB;
+	FoamPhase A = foam_phase(i.posA, i.jacA, p.A, wA, p.apart, i);
+	FoamPhase B = foam_phase(i.posB, i.jacB, p.B, wB, p.apart, i);
+
+	// ---- what the fine structure adds up to when it is smaller than a pixel
+	float2 st = (float2((T - foam_T_MIN) / (foam_T_MAX - foam_T_MIN), spread / foam_SPREAD_MAX) * float2(63.0f, 15.0f) + 0.5f) / float2(64.0f, 16.0f);
+	float4 farR = responseTex.SampleLevel(smp, clamp(st, float2(0.5f / 64.0f, 0.5f / 16.0f), float2(63.5f / 64.0f, 15.5f / 16.0f)), 0.0f);
+	o.white = farR.x;
+	o.film = farR.y;
+	o.pit = farR.z;
+	o.dim = farR.w;
+
+	// Metres per pixel, measured against the size that bubbles have here.
+	float px = max(sqrt(length(i.dx) * length(i.dy)) / lerp(A.size, B.size, wB), 1e-5f);
+	float blur = smoothstep(0.25f * foam_RAFT_BUBBLE, 0.8f * foam_RAFT_BUBBLE, px);
+	// Unresolved walls: the bright ones face the sun on average.
+	float2 micro = -0.16f * i.sun.xz;
+	// Domes of the resolved fine foam, for the white only, and as the mirror sees them.
+	float2 tilt = float2(0.0f, 0.0f);
+	float2 cap = float2(0.0f, 0.0f);
+	float fine = foam_fine(T);
+	float grain = smoothstep(0.3f * foam_FROTH_BUBBLE, foam_FROTH_BUBBLE, px);
+	float closedT = foam_closed(T);
+	// Where fine foam drains away, groups of larger bubbles stand out on the
+	// shoulders of the same holes. Use the drifting lace before its ragged edge.
+	float exposed = smoothstep(-1.0f, 0.8f, p.lace.coarse);
+	float alive = foam_alive(T, exposed);
+
+	float2 macroSlope = o.slope;
+
+	// ---- raft of small bubbles
+	if (blur < 1.0f)
+	{
+		float soft = 0.025f + 0.2f * blur;
+		FoamRaft r = (FoamRaft)0;
+		if (wA > 0.0f) { r = foam_raft(raftTex, smp, A, alive, soft); }
+		if (wB > 0.0f) { FoamRaft q = foam_raft(raftTex, smp, B, alive, soft); if (q.h > r.h) { r = q; } }
+		FoamMicro m = foam_micro(r.h, r.top, T, dot(r.d, i.sun.xz), r.order, blur, px / (0.5f * foam_RAFT_BUBBLE));
+		// The fine foam between the raft bubbles, resolved into its own bubbles: instead of a veil that
+		// covers the share foam_fine everywhere, that share of the small bubbles stands fully. Its edge
+		// frays into single beads, closed foam gets a grain of domes, creases and tiny pits.
+		if (grain < 1.0f && fine > 0.002f)
+		{
+			float closed = closedT;
+			float fsoft = 0.025f + 0.2f * grain;
+			float faa = px / (0.5f * foam_FROTH_BUBBLE);
+			FoamFroth f = (FoamFroth)0;
+			if (wA > 0.0f) { f = foam_froth(raftTex, smp, A, foam_share(fine, wA, A.same), closed, faa, fsoft); }
+			if (wB > 0.0f) { FoamFroth q = foam_froth(raftTex, smp, B, foam_share(fine, wB, B.same), closed, faa, fsoft); if (q.cover > f.cover) { f = q; } }
+			float nearW = 1.0f - grain;
+			// m.white and m.pit are shares of the pixel at the mean cover `fine`; here the cover is 0 or 1.
+			float k = f.cover / fine;
+			float pit = m.pit + m.white * f.pit;
+			m.white = lerp(m.white, k * m.white * (1.0f - f.pit), nearW);
+			m.pit = lerp(m.pit, k * pit, nearW);
+			tilt = f.d * f.tilt * 0.45f * nearW * (1.0f - f.pit);
+			cap = f.d * f.tiltSun;
+			o.froth = nearW * f.cover * (1.0f - f.pit) * (1.0f - blur);
+			o.frothGloss = 0.56f * foam_FROTH_BUBBLE / px;
+			// Mean of `crease` over the bubbles is about 0.3, so the foam keeps its brightness on average.
+			o.crease = 1.0f - 0.5f * nearW * (f.crease - 0.3f) * (1.0f - f.pit);
+		}
+		o.white = lerp(m.white, o.white, blur);
+		o.film = lerp(m.film, o.film, blur);
+		o.pit = lerp(m.pit, o.pit, blur);
+		o.dim = lerp(m.dim, o.dim, blur);
+		// Domes on thin foam, cavities in closed foam.
+		float cup = 1.0f - 2.0f * foam_closed(T);
+		micro = lerp(-r.d * foam_cap_slope(m.edge) * cup, micro, blur);
+		// Crumbs, and the bubbles below the fine foam: their shoulders bulge, in closed foam it dips into the cavities.
+		o.slope -= r.d * (r.buried * 0.06f * cup + m.crumb * foam_cap_slope(m.edge) * 0.35f) * (1.0f - blur);
+		o.height += max(r.h - foam_level(T) * r.top, 0.0f) * foam_RAFT_HEIGHT;
+		o.gloss = 0.34f * foam_RAFT_BUBBLE / px * (1.0f - blur);
+	}
+
+	// ---- large bubbles
+	// They stay round when the flow draws the foam out, but strong shear tears half of them: drawn-out
+	// foam carries no rows of beads.
+	float many = lerp(0.07f, 0.23f, exposed) * smoothstep(0.06f, 0.4f, T) * lerp(1.0f, 0.5f, smoothstep(3.0f, 6.0f, p.ratio));
+	float solid = smoothstep(0.5f, 1.0f, T);
+	float hazy = smoothstep(0.0035f, 0.011f, px);
+	if (hazy < 1.0f && many > 0.0f)
+	{
+		FoamDome e = (FoamDome)0;
+		if (wA > 0.0f) { e = foam_dome(domeTex, smp, A, many * lerp(wA, 1.0f, A.same) * A.seam, i); }
+		if (wB > 0.0f) { FoamDome q = foam_dome(domeTex, smp, B, many * lerp(wB, 1.0f, B.same) * B.seam, i); if (q.inside > e.inside || e.radius == 0.0f) { e = q; } }
+		if (e.radius > 0.0f)
+		{
+			float inside = e.inside * (1.0f - hazy);
+			// The outline is the one this view sees, not the circle where the bubble meets the foam.
+			float facing = clamp(dot(e.n, i.view), 0.0f, 1.0f);
+			float edge = min(sqrt(1.0f - facing * facing) / 0.95f, 1.0f);
+			float3 part = foam_bubble_large(edge, dot(e.n.xz, i.sun.xz) / max(length(e.n.xz), 0.05f), solid);
+			o.white *= 1.0f - inside * (part.x + part.y + part.z);
+			o.film = lerp(o.film, part.x, inside);
+			o.dim = lerp(o.dim, part.z, inside);
+			o.pit = lerp(o.pit, part.y * solid, inside);
+			micro = lerp(micro, -e.n.xz / e.n.y, inside);
+			o.slope = lerp(o.slope, macroSlope * 0.3f, inside);
+			o.height += inside * e.h * e.radius;
+			o.gloss = lerp(o.gloss, e.radius / px, inside);
+			// Their films are about a micrometre thin, thinner towards the top where they drain, and swirl slowly.
+			float thick = lerp(0.35f, 1.6f, e.seed) * (1.0f - 0.45f * smoothstep(0.1f, 0.75f, e.h)) + 0.12f * sin(i.time * 0.8f + 7.0f * (e.d.x - 0.6f * e.d.y) + 6.2832f * e.seed);
+			o.tint = lerp(o.tint, foam_iridescence(max(thick, 0.05f), facing), inside);
+			o.mirror = inside * (part.x + part.y) * (1.0f - solid * 0.5f);
+			// Shadow that the dome throws onto the foam around it.
+			float3 c = float3(-e.d.x, -foam_DOME_SINK, -e.d.y);
+			float along = dot(c, i.sun);
+			float miss = sqrt(max(dot(c, c) - along * along, 0.0f));
+			float thrown = (1.0f - inside) * (1.0f - hazy) * step(0.0f, along) * (1.0f - smoothstep(0.7f, 1.15f, miss));
+			// A film throws little shadow, most of the light goes through.
+			o.shadow *= 1.0f - 0.12f * thrown;
+			o.dim += 0.05f * thrown * max(1.0f - o.white - o.film - o.pit - o.dim, 0.0f);
+		}
+	}
+	float area = many * foam_DOME_COVER * hazy;
+	o.white *= 1.0f - area;
+	o.dim *= 1.0f - area;
+	o.pit = lerp(o.pit, 0.5f * solid, area);
+	o.film = lerp(o.film, 0.5f, area);
+
+	o.filmSlope = o.slope + micro;
+	o.frothSlope = o.slope - cap;
+	o.slope -= tilt;
+
+	// ---- glints of the bubbles smaller than a pixel, each kind where it is no longer resolved
+	float3 hv = normalize(i.sun + i.view);
+	// Caps reach about 64 degrees from the vertical, and neighbours hide what lies lower: with the sun low behind the
+	// eye the highlights sit on the hidden flanks, and the round bubbles give no glints at all.
+	float seen = smoothstep(0.42f, 0.62f, hv.y);
+	if (i.sun.y > 0.0f && i.detail > 0.0f)
+	{
+		float raftShare = alive * (1.0f - 0.8f * closedT) * blur;
+		float frothShare = fine * grain * (1.0f - area);
+		float domeShare = many * foam_DOME_COVER * hazy;
+		float facets = foam_FACETS * closedT * grain * (1.0f - area);
+		// Half vector against the foam's own slope.
+		float3 nf = normalize(float3(-o.slope.x, 1.0f, -o.slope.y));
+		float hc = max(dot(hv, nf), 1e-3f);
+		float2 hs = (hv.xz - nf.xz * hc) / hc;
+		float g = 0.0f;
+		if (wA > 0.0f) { g += wA * foam_glitters(A, frothShare, raftShare, domeShare, facets, seen, hs, hc, i.time); }
+		if (wB > 0.0f) { g += wB * foam_glitters(B, frothShare, raftShare, domeShare, facets, seen, hs, hc, i.time); }
+		o.sparkle = g / (4.0f * max(i.view.y, 0.15f));
+	}
+	// Seen at a flat angle the walls of many bubbles line up and the veil looks denser.
+	float open = max(1.0f - o.white - o.pit - o.dim, 1e-3f);
+	o.film = open * (1.0f - pow(max(1.0f - o.film / open, 0.0f), 1.0f + 0.45f * (1.0f / max(i.view.y, 0.18f) - 1.0f)));
+
+	// ---- self shadowing: does a mound towards the sun stand higher than the sun line?
+	float run = length(i.sun.xz);
+	if (T > 0.05f && run > 0.7f && i.sun.y > 0.0f && i.detail > 0.0f)
+	{
+		float2 dir = i.sun.xz / run;
+		float rise = i.sun.y / run;
+		float block = 0.0f;
+		float here = foam_relief(p.profile.mean - p.profile.spread * p.lace.coarse, p.lace.coarse, lump);
+		float texel = sqrt(length(i.dx) * length(i.dy));
+		for (int k = 0; k < 2; k++)
+		{
+			float s = (k == 1) ? 0.055f : 0.020f;
+			float reach = max(s * 0.45f, texel);
+			float G = 0.0f;
+			if (p.kA > 0.0f) { G += p.kA * foam_lace_tap(laceTex, smp, i.posA, foam_mul(i.jacA, dir) * s, p.A.big, reach); }
+			if (p.kB > 0.0f) { G += p.kB * foam_lace_tap(laceTex, smp, i.posB, foam_mul(i.jacB, dir) * s, p.B.big, reach); }
+			if (any(p.turn.weights > float2(0.0f, 0.0f)))
+			{
+				float2 offset = foam_TURN_SCALE * dir * s;
+				G += p.turn.weights.x * foam_lace_tap(laceTex, smp, p.turn.a, offset, 1.0f, reach * foam_TURN_SCALE);
+				G += p.turn.weights.y * foam_lace_tap(laceTex, smp, p.turn.b, offset, 1.0f, reach * foam_TURN_SCALE);
+			}
+			float D = max(i.density + dot(i.densitySlope, dir) * s, 0.0f);
+			FoamProfile q = foam_profile(D, p.lacing);
+			block = max(block, smoothstep(-0.10f, 0.22f, (foam_relief(q.mean - q.spread * G, G, foam_lump(D)) - here) * p.calm / s - rise));
+		}
+		// Foam is a bright scatterer, a good part of the light finds its way through the mound.
+		o.shadow *= 1.0f - 0.80f * block;
+	}
+
+	// Crevices see less sky than crests.
+	o.occlusion = 1.0f - 0.28f * smoothstep(-1.2f, 2.2f, p.lace.G) * smoothstep(0.4f, 1.0f, T) - 0.12f * (1.0f - solid);
+	o.coverage = clamp(o.white + o.film + o.pit + o.dim, 0.0f, 1.0f);
+	return o;
+}
+
+// ------------------------------------------------------------------ reading the simulation
+
+struct FoamField
+{
+	float4 value;
+	float4 dx;           // derivatives per texel
+	float4 dz;
+};
+
+/**
+ * Quadratic B-spline in four bilinear taps, with its exact gradient. Hides the cells of the solver.
+ * smp must filter linearly and clamp.
+ */
+FoamField foam_spline(Texture2D tex, SamplerState smp, float2 uv)
+{
+	uint w, h;
+	tex.GetDimensions(w, h);
+	float2 size = float2(w, h);
+	float2 p = uv * size;
+	float2 c = floor(p) + 0.5f;
+	float2 f = p - c;
+	float2 a = 0.5f - f;
+	float2 b = 0.5f + f;
+	float2 lo = (c - 0.5f * a) / size;
+	float2 hi = (c + 0.5f * b) / size;
+	float4 t00 = tex.SampleLevel(smp, lo, 0.0f);
+	float4 t10 = tex.SampleLevel(smp, float2(hi.x, lo.y), 0.0f);
+	float4 t01 = tex.SampleLevel(smp, float2(lo.x, hi.y), 0.0f);
+	float4 t11 = tex.SampleLevel(smp, hi, 0.0f);
+	FoamField o;
+	float4 x0 = t00 * a.y + t01 * b.y;
+	float4 x1 = t10 * a.y + t11 * b.y;
+	o.value = x0 * a.x + x1 * b.x;
+	o.dx = 2.0f * (x1 - x0);
+	o.dz = 2.0f * ((t01 - t00) * a.x + (t11 - t10) * b.x);
+	return o;
+}
+
+/** Builds the input from the simulation textures. uv = position in the domain, cells = texels per metre. */
+FoamInput foam_input(Texture2D foamTex, Texture2D driftTex, SamplerState clampSmp, float2 uv, float cells, float2 xz, float weightB)
+{
+	FoamField f = foam_spline(foamTex, clampSmp, uv);
+	FoamField d = foam_spline(driftTex, clampSmp, uv);
+	FoamInput i = (FoamInput)0;
+	i.xz = xz;
+	i.posA = xz - d.value.xy;
+	i.posB = xz - d.value.zw;
+	i.jacA = foam_mat2(float2(1.0f, 0.0f) - d.dx.xy * cells, float2(0.0f, 1.0f) - d.dz.xy * cells);
+	i.jacB = foam_mat2(float2(1.0f, 0.0f) - d.dx.zw * cells, float2(0.0f, 1.0f) - d.dz.zw * cells);
+	i.weightB = weightB;
+	i.density = f.value.x;
+	i.densitySlope = float2(f.dx.x, f.dz.x) * cells;
+	i.detail = 1.0f;
+	return i;
+}
+
+// ------------------------------------------------------------------ Unreal material glue (port only)
+// Upstream lights the foam itself (foam_shade); here SingleLayerWater does, so the foam surface is
+// mapped onto material attributes: coverage -> Opacity, the white/film/pit/dim shares -> an albedo
+// mix, the foam slopes -> Normal, gloss -> Roughness, glints -> Emissive.
+
+struct FSwashFoamShading
+{
+	float Coverage;      // SingleLayerWater Opacity
+	float3 Albedo;       // coverage-normalised base colour of the foam
+	float3 Normal;       // world normal (Unreal, Z up) of the foam surface
+	float Roughness;
+	float3 Emissive;     // sun glints, in units of SunRadiance
+	float Thickness;     // the field T, for debugging
+};
+
+/** Unreal (X, Y, Z up) <-> library (x, y up, z): xz = (X, Y), y = Z. */
+float3 SwashFoamToLib(float3 v) { return float3(v.x, v.z, v.y); }
+
+/**
+ * simUV: position in the simulation domain, cellsPerMetre: sim texels per metre, worldXY: metres,
+ * domainMask: 1 inside the simulated square, extraDensity: foam the solver does not make (whitecaps),
+ * waterNormal / sunDir / viewDir: Unreal world space, sunDir and viewDir point away from the surface.
+ */
+FSwashFoamShading SwashFoamShade(
+	Texture2D FoamTex, Texture2D DriftTex, SamplerState DriftSmp,
+	Texture2D LaceTex, SamplerState LaceSmp, Texture2D RaftTex, Texture2D DomeTex, Texture2D ResponseTex,
+	float2 simUV, float cellsPerMetre, float2 worldXY, float domainMask, float extraDensity, float depth,
+	float2 dxM, float2 dyM, float3 waterNormal, float3 sunDir, float3 viewDir, float time, float weightB, float detail)
+{
+	FSwashFoamShading s = (FSwashFoamShading)0;
+	s.Normal = waterNormal;
+
+	// The drift texture and its sampler stand in for both simulation fields (same size, clamped, linear).
+	FoamInput i = foam_input(FoamTex, DriftTex, DriftSmp, simUV, cellsPerMetre, worldXY, weightB);
+	// Outside of the simulated square the pattern moves along with its rim.
+	i.density = max(i.density * domainMask, extraDensity);
+	i.densitySlope *= domainMask;
+	i.depth = depth;
+	i.dx = dxM;
+	i.dy = dyM;
+	i.sun = SwashFoamToLib(sunDir);
+	i.view = SwashFoamToLib(viewDir);
+	i.time = time;
+	i.detail = detail;
+	i.roller = float3(0.0f, 0.0f, 0.0f); // Step 3 (breaking roller) feeds this
+
+	// One wrapping trilinear sampler serves every foam texture, as upstream.
+	FoamSurface f = foam_surface(LaceTex, RaftTex, DomeTex, ResponseTex, LaceSmp, i);
+	s.Thickness = f.thickness;
+	s.Coverage = f.coverage;
+	if (f.coverage <= 0.0f)
+	{
+		return s;
+	}
+
+	// Albedos from foam_shade: white 0.66 (in its creases), film 0.55, pit about 0.26 at 0.8 of the light,
+	// dim nearly black (lit by the sky through two films). Self-shadowing dims the sunlit part.
+	float3 premult = float3(0.66f, 0.655f, 0.645f) * (f.white * f.crease)
+	               + float3(0.55f, 0.545f, 0.535f) * f.film
+	               + float3(0.21f, 0.212f, 0.212f) * f.pit
+	               + float3(0.04f, 0.04f, 0.04f) * f.dim;
+	float light = lerp(1.0f, f.shadow, 0.75f) * lerp(1.0f, f.occlusion, 0.5f);
+	s.Albedo = premult / max(f.coverage, 1e-3f) * light;
+
+	// Slopes are d height / d xz; the white and the films each tilt the water normal their own way.
+	float filmShare = saturate((f.film + f.pit + f.dim) / max(f.coverage, 1e-3f));
+	float2 slope = lerp(f.slope, f.filmSlope, filmShare);
+	s.Normal = normalize(waterNormal - float3(slope.x, slope.y, 0.0f));
+
+	// Fine foam is a diffuse scatterer; resolved films are smooth mirrors.
+	float filmGloss = saturate(f.gloss / 8.0f);
+	s.Roughness = lerp(0.75f, lerp(0.38f, 0.12f, filmGloss), filmShare);
+
+	// Mirror images of the sun in the films (foam_spot) and unresolved glints (sparkle), as in foam_shade.
+	float3 nLib = SwashFoamToLib(waterNormal);
+	float3 h = normalize(i.sun + i.view);
+	float mu = max(i.view.y, 0.15f);
+	float rf = foam_film_fresnel(dot(i.sun, h));
+	float3 nf = normalize(nLib - float3(f.filmSlope.x, 0.0f, f.filmSlope.y));
+	float3 nfr = normalize(nLib - float3(f.frothSlope.x, 0.0f, f.frothSlope.y));
+	float3 mirrors = foam_spot(nf, h, f.gloss, mu) * (f.film + f.pit) * f.tint
+	               + foam_spot(nfr, h, f.frothGloss, mu) * (f.froth * f.white)
+	               + f.sparkle;
+	s.Emissive = (i.sun.y > 0.0f) ? min(rf * mirrors, float3(4.0f, 4.0f, 4.0f)) * f.shadow * detail : float3(0.0f, 0.0f, 0.0f);
+	return s;
+}
