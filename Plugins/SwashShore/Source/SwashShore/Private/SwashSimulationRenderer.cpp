@@ -230,6 +230,7 @@ public:
 		SHADER_PARAMETER(float, Dx)
 		SHADER_PARAMETER(float, FrameDt)
 		SHADER_PARAMETER(float, Gravity)
+		SHADER_PARAMETER(float, SeaLevelMeters)
 		SHADER_PARAMETER(float, FoamGain)
 		SHADER_PARAMETER(float, FoamLife)
 		SHADER_PARAMETER(uint32, DriftResetMask)
@@ -715,6 +716,7 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 				Params->Dx = Dx;
 				Params->FrameDt = Input.FrameDt;
 				Params->Gravity = Input.Gravity;
+				Params->SeaLevelMeters = Input.SeaLevelMeters;
 				Params->FoamGain = Input.FoamGain;
 				Params->FoamLife = Input.FoamLife;
 				Params->DriftResetMask = Input.DriftResetMask;

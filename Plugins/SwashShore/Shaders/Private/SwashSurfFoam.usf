@@ -165,6 +165,12 @@ void CS_SurfFoam(uint3 Gid : SV_DispatchThreadID)
 	float steep = length(float2(zx, zy)) / (2.0f * Dx);
 
 	float breaking = smoothstep(0.14f, 0.44f, rise / celerity) * smoothstep(0.12f, 0.38f, steep) * smoothstep(0.006f, 0.045f, h);
+	// Depth limit: waves break once the crest stands a good share of the still-water depth above sea level
+	// (H/d ~ 0.78, crest ~0.4-0.5 d). Without dispersion the solver steepens even small swell into fronts the
+	// test above reads as bores, so offshore the crest has to be high enough too. Inner-surf bores keep
+	// ~0.3 d; on the beach (bed near or above sea level) the depth floor keeps the gate open.
+	float crestOverDepth = (z - SeaLevelMeters) / max(SeaLevelMeters - C.w, 0.05f);
+	breaking *= smoothstep(0.18f, 0.40f, crestOverDepth);
 	// Fade breaking generation smoothly near the outer/lateral simulation boundaries so no rectangular box edge forms
 	float2 pLocalM = SwashCellWorldMeters(i, Dx, size.x, float2(0.0f, 0.0f));
 	float halfDomainM = 0.5f * Dx * size.x;
