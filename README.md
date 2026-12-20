@@ -6,6 +6,8 @@ Real-time GPU **ocean, breaking surf, swash, and wet/deformable sand** simulatio
 
 ## Screenshots
 
+In-game captures (standalone game, 1920×1080), taken with the capture tour described under [Building & Running](#5-offline-simulation-check-and-captures-optional).
+
 | Shoreline Overview Panorama | Breaking Bore & Boulder Swash |
 | :---: | :---: |
 | ![Shoreline Overview](Docs/Screenshots/01_shoreline_overview.png) | ![Breaking Wave Swash](Docs/Screenshots/02_breaking_wave_swash.png) |
@@ -14,9 +16,9 @@ Real-time GPU **ocean, breaking surf, swash, and wet/deformable sand** simulatio
 | :---: | :---: |
 | ![Wet Sand & Swash Marks](Docs/Screenshots/03_wet_sand_recede.png) | ![Interactive Sand Channel](Docs/Screenshots/04_interactive_sand_channel.png) |
 
-| Surf-to-Offshore FFT & Cnoidal Swell Horizon |
+| Offshore FFT Wind Waves & Cnoidal Swell to the Horizon |
 | :---: |
-| ![Offshore FFT & Horizon Seam](Docs/Screenshots/05_offshore_fft_seam.png) |
+| ![Offshore FFT & Horizon](Docs/Screenshots/05_offshore_fft_horizon.png) |
 
 ---
 
@@ -62,7 +64,7 @@ UnrealShore/
 │       └── RT_Swash*.uasset (Surface, Foam, Drift, SandState, FFTDisp, FFTNormal)
 ├── Docs/
 │   ├── Phase1_Realism_Plan.md, Phase2_Foam_Spray_Plan.md, Shore_Simulation_Literature.md
-│   └── Screenshots/01_shoreline_overview.png .. 05_offshore_fft_seam.png
+│   └── Screenshots/01_shoreline_overview.png .. 05_offshore_fft_horizon.png
 ├── Plugins/SwashShore/
 │   ├── SwashShore.uplugin
 │   ├── Shaders/Private/
@@ -77,7 +79,7 @@ UnrealShore/
 │       ├── SwashShore/         # Runtime simulation actor, RDG renderer, USwashWaterWaves, foam bake subsystem
 │       └── SwashShoreEditor/   # SwashDemoBuilderCommandlet
 └── Source/
-    ├── UnrealShore/
+    ├── UnrealShore/            # demo game module, incl. the -SwashCaptureTour screenshot tour
     ├── UnrealShore.Target.cs
     └── UnrealShoreEditor.Target.cs
 ```
@@ -138,6 +140,12 @@ The log ends with `MaterialCheck M_SwashOcean Errors=0 ShaderMapComplete=1` (and
 - Steps the GPU simulation for 14.5 s without re-saving assets, logs `SimCheck` (max depth, foam, wetness) and a `FoamBand` foam/depth profile across the shore, and writes five captures to `Saved/SwashDemoCaptures` (`-OutputDir=<folder>` to change).
 - Add `-FoamTimeline` to step 60 s instead and log the share of offshore cells with foam every second (useful when tuning breaking).
 - The captures use `SceneCapture2D`, which lights the `SingleLayerWater` surface differently from the game (some views show the water black). Judge the look in the editor or the standalone game.
+
+**In-game captures (the README screenshots):** run the standalone game with `-SwashCaptureTour`. It holds a fixed camera at the five demo views, digs the sand channel and splashes it for shot 4, saves each view with `HighResShot` at 1920×1080 (the rendered scene only, no UI or on-screen messages) and quits after about 46 s:
+```powershell
+& "<UE_ROOT>\Engine\Binaries\Win64\UnrealEditor.exe" "<PROJECT>" -game -windowed -ResX=1600 -ResY=900 -SwashCaptureTour
+```
+The pictures land in `Saved/SwashCaptureTour` (`-SwashCaptureTourDir=<folder>` to change); copy them to `Docs/Screenshots` to update the README. Poses and timing are in `Source/UnrealShore/SwashCaptureTour.cpp`.
 
 ### Troubleshooting
 - **`Unable to build while Live Coding is active`:** close the editor and any running game, or press `Ctrl+Alt+F11` in the editor to use Live Coding instead.
