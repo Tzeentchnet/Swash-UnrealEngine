@@ -95,6 +95,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|RenderTargets")
 	TObjectPtr<UTextureRenderTarget2D> FFTNormalRT = nullptr;
 
+	/** Breaking roller per cell: carrier velocity (m/s), local intensity on the face, strength. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|RenderTargets")
+	TObjectPtr<UTextureRenderTarget2D> RollerRT = nullptr;
+
 	/** Optional dynamic material instances to receive live render target bindings automatically. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|Scene")
 	TArray<TObjectPtr<UMaterialInstanceDynamic>> BoundMaterialInstances;

@@ -43,6 +43,7 @@ struct FSwashSimulationFrameInput
 	FTextureRenderTargetResource* SandStateRT = nullptr;
 	FTextureRenderTargetResource* FFTDisplacementRT = nullptr;
 	FTextureRenderTargetResource* FFTNormalRT = nullptr;
+	FTextureRenderTargetResource* RollerRT = nullptr;
 };
 
 /**
@@ -61,6 +62,8 @@ public:
 	TRefCountPtr<IPooledRenderTarget> DriftState[2];
 	TRefCountPtr<IPooledRenderTarget> SandState[2];
 	TRefCountPtr<IPooledRenderTarget> RaftState; // foam raft velocity per block, read next frame
+	TRefCountPtr<IPooledRenderTarget> ZoneState[2];   // breaking fronts per block: where faces go, a few frames of memory
+	TRefCountPtr<IPooledRenderTarget> RollerState[2]; // breaking roller per block, travelling with the bore
 	FTextureRHIRef TerrainHeightRHI;
 	FTextureRHIRef SolidHeightRHI;
 

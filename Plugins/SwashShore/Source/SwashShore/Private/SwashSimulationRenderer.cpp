@@ -218,6 +218,64 @@ public:
 };
 IMPLEMENT_GLOBAL_SHADER(FSwashWaterContinuityCS, "/Plugin/SwashShore/Private/SwashWaterSim.usf", "CS_WaterContinuity", SF_Compute);
 
+// Breaking roller: composed surface + steep drops per front block
+class FSwashFrontComposeCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FSwashFrontComposeCS);
+	SHADER_USE_PARAMETER_STRUCT(FSwashFrontComposeCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(uint32, GridSize)
+		SHADER_PARAMETER(float, Dx)
+		SHADER_PARAMETER(float, SeaLevelMeters)
+		SHADER_PARAMETER(uint32, FrontBlock)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, WaterStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float>, TerrainHeightTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, SandStateTex)
+		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float2>, BaseOutTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, FrontOutTex)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FSwashFrontComposeCS, "/Plugin/SwashShore/Private/SwashSurfFoam.usf", "CS_FrontCompose", SF_Compute);
+
+// Breaking roller: fronts, jump speed & strength, spread over the face, carried in the roller's frame
+class FSwashRollerSpreadCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FSwashRollerSpreadCS);
+	SHADER_USE_PARAMETER_STRUCT(FSwashRollerSpreadCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(uint32, GridSize)
+		SHADER_PARAMETER(float, Dx)
+		SHADER_PARAMETER(float, FrameDt)
+		SHADER_PARAMETER(float, Gravity)
+		SHADER_PARAMETER(float, SeaLevelMeters)
+		SHADER_PARAMETER(uint32, ResetFlag)
+		SHADER_PARAMETER(uint32, FrontBlock)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, WaterStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, FrontInTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, ZoneInTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, RollerInTex)
+		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, ZoneOutTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RollerOutTex)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FSwashRollerSpreadCS, "/Plugin/SwashShore/Private/SwashSurfFoam.usf", "CS_RollerSpread", SF_Compute);
+
 // Surf, Foam & Composition Passes
 class FSwashSurfFoamCS : public FGlobalShader
 {
@@ -229,6 +287,7 @@ public:
 		SHADER_PARAMETER(uint32, GridSize)
 		SHADER_PARAMETER(float, Dx)
 		SHADER_PARAMETER(float, FrameDt)
+		SHADER_PARAMETER(float, SimTime)
 		SHADER_PARAMETER(float, Gravity)
 		SHADER_PARAMETER(float, SeaLevelMeters)
 		SHADER_PARAMETER(float, FoamGain)
@@ -247,10 +306,14 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float>, SolidHeightTex)
 		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, SandStateTex)
 		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, RaftInTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float2>, BaseInTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, ZoneInTex)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, RollerInTex)
 		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, FoamOutTex)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, DriftOutTex)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, FlowOutTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RollerRenderOutTex)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -351,6 +414,10 @@ void FSwashSimulationGPUResources::ReleaseAll()
 	SandState[0].SafeRelease();
 	SandState[1].SafeRelease();
 	RaftState.SafeRelease();
+	ZoneState[0].SafeRelease();
+	ZoneState[1].SafeRelease();
+	RollerState[0].SafeRelease();
+	RollerState[1].SafeRelease();
 	TerrainHeightRHI.SafeRelease();
 	SolidHeightRHI.SafeRelease();
 	FFTH0.SafeRelease();
@@ -424,6 +491,10 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 				GPUResources->SandState[0].SafeRelease();
 				GPUResources->SandState[1].SafeRelease();
 				GPUResources->RaftState.SafeRelease();
+				GPUResources->ZoneState[0].SafeRelease();
+				GPUResources->ZoneState[1].SafeRelease();
+				GPUResources->RollerState[0].SafeRelease();
+				GPUResources->RollerState[1].SafeRelease();
 				GPUResources->TerrainHeightRHI.SafeRelease();
 				GPUResources->SolidHeightRHI.SafeRelease();
 				GPUResources->AllocatedGridSize = GridSize;
@@ -498,6 +569,29 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 			const uint32 RaftBlock = uint32(FMath::Max(2, FMath::RoundToInt(0.375f * float(GridSize) / FMath::Max(Input.SimExtentMeters, 1.0f))));
 			const int32 RaftSize = FMath::DivideAndRoundUp(GridSize, int32(RaftBlock));
 			FRDGTextureRef RaftRDG = EnsurePooledTexture(GraphBuilder, GPUResources->RaftState, TEXT("Swash.Raft"), RaftSize, PF_FloatRGBA, bTmp);
+
+			// Breaking-roller blocks of 28 to 38 cm (upstream FRONT_BLOCK: fine enough to follow a front, coarse
+			// enough to reach a metre behind it cheaply). The compose kernel packs (8 / FrontBlock)^2 blocks per
+			// 8 x 8 group, so FrontBlock is 2, 4 or 8: 2 at the default 15.6 cm cells. Like the raft, the roller
+			// starts at zero and never forces a reset by itself.
+			const float CellMeters = FMath::Max(Input.SimExtentMeters, 1.0f) / float(GridSize);
+			uint32 FrontBlock = 2u;
+			for (uint32 Candidate : { 4u, 8u })
+			{
+				if (FMath::Abs(float(Candidate) * CellMeters - 0.33f) < FMath::Abs(float(FrontBlock) * CellMeters - 0.33f))
+				{
+					FrontBlock = Candidate;
+				}
+			}
+			const int32 FrontBlocks = FMath::DivideAndRoundUp(GridSize, int32(FrontBlock));
+			FRDGTextureRef ZoneRDG[2] = {
+				EnsurePooledTexture(GraphBuilder, GPUResources->ZoneState[0], TEXT("Swash.Zone0"), FrontBlocks, PF_FloatRGBA, bTmp),
+				EnsurePooledTexture(GraphBuilder, GPUResources->ZoneState[1], TEXT("Swash.Zone1"), FrontBlocks, PF_FloatRGBA, bTmp)
+			};
+			FRDGTextureRef RollerRDG[2] = {
+				EnsurePooledTexture(GraphBuilder, GPUResources->RollerState[0], TEXT("Swash.Roller0"), FrontBlocks, PF_FloatRGBA, bTmp),
+				EnsurePooledTexture(GraphBuilder, GPUResources->RollerState[1], TEXT("Swash.Roller1"), FrontBlocks, PF_FloatRGBA, bTmp)
+			};
 
 			FRDGTextureRef TerrainRDG = RegisterExternalTexture(GraphBuilder, GPUResources->TerrainHeightRHI, TEXT("Swash.TerrainHeight"));
 			FRDGTextureRef SolidRDG = RegisterExternalTexture(GraphBuilder, GPUResources->SolidHeightRHI, TEXT("Swash.SolidHeight"));
@@ -709,12 +803,62 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 			FRDGTextureRef FlowRDG = GraphBuilder.CreateTexture(
 				FRDGTextureDesc::Create2D(FIntPoint(GridSize, GridSize), PF_FloatRGBA, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV),
 				TEXT("Swash.Flow"));
+			FRDGTextureRef BaseRDG = GraphBuilder.CreateTexture(
+				FRDGTextureDesc::Create2D(FIntPoint(GridSize, GridSize), PF_G32R32F, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV),
+				TEXT("Swash.SurfaceBase"));
+			FRDGTextureRef FrontRDG = GraphBuilder.CreateTexture(
+				FRDGTextureDesc::Create2D(FIntPoint(FrontBlocks, FrontBlocks), PF_FloatRGBA, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV),
+				TEXT("Swash.Fronts"));
+			FRDGTextureRef RollerRenderOutRDG = GraphBuilder.CreateTexture(
+				FRDGTextureDesc::Create2D(FIntPoint(GridSize, GridSize), PF_FloatRGBA, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV),
+				TEXT("Swash.RollerOut"));
+
+			// Breaking roller: the surface before the faces and the steep drops in it, per front block
+			{
+				TShaderMapRef<FSwashFrontComposeCS> ComposeFrontCS(ShaderMap);
+				auto* Params = GraphBuilder.AllocParameters<FSwashFrontComposeCS::FParameters>();
+				Params->GridSize = GridSize;
+				Params->Dx = Dx;
+				Params->SeaLevelMeters = Input.SeaLevelMeters;
+				Params->FrontBlock = FrontBlock;
+				Params->WaterStateTex = GraphBuilder.CreateSRV(WaterRDG[WaterIdx]);
+				Params->TerrainHeightTex = GraphBuilder.CreateSRV(TerrainRDG);
+				Params->SandStateTex = GraphBuilder.CreateSRV(SandRDG[0]);
+				Params->LinearClampSampler = LinearClamp;
+				Params->BaseOutTex = GraphBuilder.CreateUAV(BaseRDG);
+				Params->FrontOutTex = GraphBuilder.CreateUAV(FrontRDG);
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Swash.Surf.FrontCompose"), ComposeFrontCS, Params, FIntVector(Groups, Groups, 1));
+			}
+
+			// Fronts and their rollers, spread back over each face and carried with the bore
+			{
+				TShaderMapRef<FSwashRollerSpreadCS> SpreadCS(ShaderMap);
+				auto* Params = GraphBuilder.AllocParameters<FSwashRollerSpreadCS::FParameters>();
+				Params->GridSize = GridSize;
+				Params->Dx = Dx;
+				Params->FrameDt = Input.FrameDt;
+				Params->Gravity = Input.Gravity;
+				Params->SeaLevelMeters = Input.SeaLevelMeters;
+				Params->ResetFlag = bDoReset ? 1u : 0u;
+				Params->FrontBlock = FrontBlock;
+				Params->WaterStateTex = GraphBuilder.CreateSRV(WaterRDG[WaterIdx]);
+				Params->FrontInTex = GraphBuilder.CreateSRV(FrontRDG);
+				Params->ZoneInTex = GraphBuilder.CreateSRV(ZoneRDG[0]);
+				Params->RollerInTex = GraphBuilder.CreateSRV(RollerRDG[0]);
+				Params->LinearClampSampler = LinearClamp;
+				Params->ZoneOutTex = GraphBuilder.CreateUAV(ZoneRDG[1]);
+				Params->RollerOutTex = GraphBuilder.CreateUAV(RollerRDG[1]);
+				const int32 FrontGroups = FMath::DivideAndRoundUp(FrontBlocks, 8);
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Swash.Surf.RollerSpread"), SpreadCS, Params, FIntVector(FrontGroups, FrontGroups, 1));
+			}
+
 			{
 				TShaderMapRef<FSwashSurfFoamCS> FoamCS(ShaderMap);
 				auto* Params = GraphBuilder.AllocParameters<FSwashSurfFoamCS::FParameters>();
 				Params->GridSize = GridSize;
 				Params->Dx = Dx;
 				Params->FrameDt = Input.FrameDt;
+				Params->SimTime = Input.SimTime;
 				Params->Gravity = Input.Gravity;
 				Params->SeaLevelMeters = Input.SeaLevelMeters;
 				Params->FoamGain = Input.FoamGain;
@@ -736,10 +880,14 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 				Params->SolidHeightTex = GraphBuilder.CreateSRV(SolidRDG);
 				Params->SandStateTex = GraphBuilder.CreateSRV(SandRDG[0]);
 				Params->RaftInTex = GraphBuilder.CreateSRV(RaftRDG);
+				Params->BaseInTex = GraphBuilder.CreateSRV(BaseRDG);
+				Params->ZoneInTex = GraphBuilder.CreateSRV(ZoneRDG[1]);
+				Params->RollerInTex = GraphBuilder.CreateSRV(RollerRDG[1]);
 				Params->LinearClampSampler = LinearClamp;
 				Params->FoamOutTex = GraphBuilder.CreateUAV(FoamRDG[1]);
 				Params->DriftOutTex = GraphBuilder.CreateUAV(DriftRDG[1]);
 				Params->FlowOutTex = GraphBuilder.CreateUAV(FlowRDG);
+				Params->RollerRenderOutTex = GraphBuilder.CreateUAV(RollerRenderOutRDG);
 
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Swash.Surf.Foam"), FoamCS, Params, FIntVector(Groups, Groups, 1));
 			}
@@ -812,6 +960,7 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 			CopyRDGToRenderTarget(GraphBuilder, SandRDG[1], Input.SandStateRT, TEXT("Swash.RT.SandState"));
 			CopyRDGToRenderTarget(GraphBuilder, FFTDisplacementRDG, Input.FFTDisplacementRT, TEXT("Swash.RT.FFTDisplacement"));
 			CopyRDGToRenderTarget(GraphBuilder, FFTNormalRDG, Input.FFTNormalRT, TEXT("Swash.RT.FFTNormal"));
+			CopyRDGToRenderTarget(GraphBuilder, RollerRenderOutRDG, Input.RollerRT, TEXT("Swash.RT.Roller"));
 
 			// Extract persistent pooled buffers for next frame
 			GraphBuilder.QueueTextureExtraction(WaterRDG[WaterIdx], &GPUResources->WaterState[0]);
@@ -823,6 +972,10 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 			GraphBuilder.QueueTextureExtraction(SandRDG[1], &GPUResources->SandState[0]);
 			GraphBuilder.QueueTextureExtraction(SandRDG[0], &GPUResources->SandState[1]);
 			GraphBuilder.QueueTextureExtraction(RaftRDG, &GPUResources->RaftState);
+			GraphBuilder.QueueTextureExtraction(ZoneRDG[1], &GPUResources->ZoneState[0]);
+			GraphBuilder.QueueTextureExtraction(ZoneRDG[0], &GPUResources->ZoneState[1]);
+			GraphBuilder.QueueTextureExtraction(RollerRDG[1], &GPUResources->RollerState[0]);
+			GraphBuilder.QueueTextureExtraction(RollerRDG[0], &GPUResources->RollerState[1]);
 			GraphBuilder.QueueTextureExtraction(FFTH0RDG, &GPUResources->FFTH0);
 
 			GraphBuilder.Execute();

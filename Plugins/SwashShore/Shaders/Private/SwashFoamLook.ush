@@ -1147,12 +1147,14 @@ float3 SwashFoamToLib(float3 v) { return float3(v.x, v.z, v.y); }
  * simUV: position in the simulation domain, cellsPerMetre: sim texels per metre, worldXY: metres,
  * domainMask: 1 inside the simulated square, extraDensity: foam the solver does not make (whitecaps),
  * waterNormal / sunDir / viewDir: Unreal world space, sunDir and viewDir point away from the surface.
+ * roller: RT_SwashRoller at simUV, (carrier velocity in m/s, local intensity on the face); masked by the caller.
  */
 FSwashFoamShading SwashFoamShade(
 	Texture2D FoamTex, Texture2D DriftTex, SamplerState DriftSmp,
 	Texture2D LaceTex, SamplerState LaceSmp, Texture2D RaftTex, Texture2D DomeTex, Texture2D ResponseTex,
 	float2 simUV, float cellsPerMetre, float2 worldXY, float domainMask, float extraDensity, float depth,
-	float2 dxM, float2 dyM, float3 waterNormal, float3 sunDir, float3 viewDir, float time, float weightB, float detail)
+	float2 dxM, float2 dyM, float3 waterNormal, float3 sunDir, float3 viewDir, float time, float weightB, float detail,
+	float3 roller)
 {
 	FSwashFoamShading s = (FSwashFoamShading)0;
 	s.Normal = waterNormal;
@@ -1169,7 +1171,8 @@ FSwashFoamShading SwashFoamShade(
 	i.view = SwashFoamToLib(viewDir);
 	i.time = time;
 	i.detail = detail;
-	i.roller = float3(0.0f, 0.0f, 0.0f); // Step 3 (breaking roller) feeds this
+	// On the turning face fresh clusters travel with the roller (foam_turn) instead of the long-lived drift.
+	i.roller = roller;
 
 	// One wrapping trilinear sampler serves every foam texture, as upstream.
 	FoamSurface f = foam_surface(LaceTex, RaftTex, DomeTex, ResponseTex, LaceSmp, i);

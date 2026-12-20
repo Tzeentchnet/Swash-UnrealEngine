@@ -74,6 +74,33 @@ float SwashGradNoise(float2 p)
 	return lerp(lerp(n00, n10, u.x), lerp(n01, n11, u.x), u.y);
 }
 
+// Upstream noise.wgsl gradient noise (hash21, noise_grad, gnoise): unit gradients at hashed angles and a
+// quintic fade, roughly -1..1. Kept apart from SwashGradNoise, whose hash and fade differ.
+float SwashNoiseHash21(float2 p)
+{
+	float3 q = frac(float3(p.xyx) * float3(0.1031f, 0.1030f, 0.0973f));
+	q += dot(q, q.yzx + 33.33f);
+	return frac((q.x + q.y) * q.z);
+}
+
+float2 SwashNoiseGrad(float2 i)
+{
+	float a = SwashNoiseHash21(i) * SWASH_TAU;
+	return float2(cos(a), sin(a));
+}
+
+float SwashGNoise(float2 p)
+{
+	float2 i = floor(p);
+	float2 f = p - i;
+	float2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+	float a = dot(SwashNoiseGrad(i), f);
+	float b = dot(SwashNoiseGrad(i + float2(1.0f, 0.0f)), f - float2(1.0f, 0.0f));
+	float c = dot(SwashNoiseGrad(i + float2(0.0f, 1.0f)), f - float2(0.0f, 1.0f));
+	float d = dot(SwashNoiseGrad(i + float2(1.0f, 1.0f)), f - float2(1.0f, 1.0f));
+	return 1.5f * lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
 // Cnoidal swell harmonic weights from Ursell number U = H * L^2 / d^3 (Zicore/swash seaSample.ts / longwaves.ts).
 void SwashCnoidalHarmonics(float height, float k, float depth, out float weights[SWASH_SWELL_HARMONICS])
 {

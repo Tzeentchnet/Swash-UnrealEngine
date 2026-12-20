@@ -313,6 +313,7 @@ namespace SwashDemoHelpers
 		UTextureRenderTarget2D* DriftRT,
 		UTextureRenderTarget2D* FFTDispRT,
 		UTextureRenderTarget2D* FFTNormRT,
+		UTextureRenderTarget2D* RollerRT,
 		UTexture2D* FoamPlaceholder)
 	{
 		UMaterial* Mat = CreateOrReplaceAsset<UMaterial>(TEXT("/Game/Swash"), TEXT("M_SwashOcean"));
@@ -348,6 +349,8 @@ namespace SwashDemoHelpers
 
 		auto* SurfSample = AddRTParamSample(Mat, TEXT("SwashSurfaceTex"), SurfaceRT, SimUV, Zero, -600, -320);
 		auto* FoamSample = AddRTParamSample(Mat, TEXT("SwashFoamTex"), FoamRT, SimUV, Zero, -600, -140);
+		// Breaking roller per cell: carrier velocity (m/s) and local intensity on the face (CS_SurfFoam).
+		auto* RollerSample = AddRTParamSample(Mat, TEXT("SwashRollerTex"), RollerRT, SimUV, Zero, -600, -40);
 		// The foam look samples the simulation fields itself (quadratic B-spline with its gradient).
 		auto* FoamObj = AddTextureParamObject(Mat, TEXT("SwashFoamTex"), FoamRT, -600, 40);
 		auto* DriftObj = AddTextureParamObject(Mat, TEXT("SwashDriftTex"), DriftRT, -600, 100);
@@ -459,11 +462,13 @@ namespace SwashDemoHelpers
 			float3 sunDir = normalize(Sun.xyz + float3(0.0f, 0.0f, 1e-4f));
 			float weightB = 1.0f - saturate(DriftFoam.x);
 			float detail = 1.0f - smoothstep(30.0f, 50.0f, camDistM);
+			// The roller's carrier (zero outside the simulated square) and its intensity on the turning face.
+			float3 roller = float3(Roller.xy * step(0.001f, domainMask), Roller.z * domainMask);
 			FSwashFoamShading fs = SwashFoamShade(
 				FoamObj, DriftObj, DriftObjSampler,
 				LaceTex, LaceTexSampler, RaftTex, DomeTex, ResponseTex,
 				simUV, cellsPerMetre, worldM, domainMask, whitecap, depthM,
-				ddx(worldM), ddy(worldM), waterNormal, sunDir, viewDir, SeaTime.y, weightB, detail);
+				ddx(worldM), ddy(worldM), waterNormal, sunDir, viewDir, SeaTime.y, weightB, detail, roller);
 			// The water mesh sinks below dry sand, so foam can only show where there is water.
 			float foamCov = fs.Coverage * lerp(1.0f, smoothstep(0.0004f, 0.003f, depthM), domainMask);
 
@@ -506,6 +511,7 @@ namespace SwashDemoHelpers
 				{ TEXT("SunRad"), MPCSunRadiance },
 				{ TEXT("Surf"), SurfSample },
 				{ TEXT("Foam"), FoamSample },
+				{ TEXT("Roller"), RollerSample },
 				{ TEXT("FFTNorm"), FFTNormSample },
 				{ TEXT("FFTNorm2"), FFTNormSample2 },
 				{ TEXT("FoamObj"), FoamObj },
@@ -1348,10 +1354,11 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		UTextureRenderTarget2D* SandStateRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashSandState"), 512, RTF_RGBA16f, TA_Clamp);
 		UTextureRenderTarget2D* FFTDispRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashFFTDisp"), 256, RTF_RGBA16f, TA_Wrap);
 		UTextureRenderTarget2D* FFTNormRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashFFTNormal"), 256, RTF_RGBA16f, TA_Wrap);
+		UTextureRenderTarget2D* RollerRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashRoller"), 512, RTF_RGBA16f, TA_Clamp);
 
 		// 3. Build Materials & Boulder Mesh
 		UTexture2D* FoamPlaceholder = SwashDemoHelpers::CreateFoamPlaceholderTexture();
-		UMaterial* OceanMat = SwashDemoHelpers::BuildOceanMaterial(MPC, SurfaceRT, FoamRT, DriftRT, FFTDispRT, FFTNormRT, FoamPlaceholder);
+		UMaterial* OceanMat = SwashDemoHelpers::BuildOceanMaterial(MPC, SurfaceRT, FoamRT, DriftRT, FFTDispRT, FFTNormRT, RollerRT, FoamPlaceholder);
 		UMaterial* LandscapeMat = SwashDemoHelpers::BuildLandscapeMaterial(MPC, SurfaceRT, FoamRT, SandStateRT);
 		UMaterial* BoulderMat = SwashDemoHelpers::BuildBoulderMaterial(MPC, FoamRT);
 		UStaticMesh* BoulderMesh = SwashDemoHelpers::BuildGraniteBoulderMesh(BoulderMat);
@@ -1574,6 +1581,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		SwashActor->SandStateRT = SandStateRT;
 		SwashActor->FFTDisplacementRT = FFTDispRT;
 		SwashActor->FFTNormalRT = FFTNormRT;
+		SwashActor->RollerRT = RollerRT;
 		SwashActor->SwellSettings.SignificantHeightMeters = 0.48f;
 		SwashActor->SwellSettings.PeriodSeconds = 7.7f;
 		SwashActor->SwellSettings.DirectionDegrees = -9.0f;
@@ -1666,23 +1674,26 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 				if (bFoamTimeline && (Frame % 60) == 59 && SwashActor->FoamRT)
 				{
 					FlushRenderingCommands();
-					TArray<FLinearColor> F;
+					TArray<FLinearColor> F, R;
 					SwashActor->FoamRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(F);
+					if (SwashActor->RollerRT) { SwashActor->RollerRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(R); }
+					const bool bRoller = R.Num() == F.Num();
 					const int32 N = FMath::RoundToInt(FMath::Sqrt(float(F.Num())));
 					FString Line;
 					for (int32 Band = 0; Band < 10; ++Band) // X -50 .. 0 m in 5 m bands
 					{
-						double Sum = 0; int32 Above = 0, Thick = 0, Count = 0;
+						double Sum = 0; int32 Above = 0, Thick = 0, Rolling = 0, Count = 0;
 						for (int32 y = 0; y < N; ++y)
 						{
 							for (int32 x = Band * N / 16; x < (Band + 1) * N / 16; ++x)
 							{
 								const float D = F[y * N + x].R; Sum += D; Above += D >= 0.004f; Thick += D >= 0.1f; ++Count;
+								Rolling += bRoller && R[y * N + x].B >= 0.05f;
 							}
 						}
-						Line += FString::Printf(TEXT(" %3d/%3d"), FMath::RoundToInt(100.0 * Above / Count), FMath::RoundToInt(100.0 * Thick / Count));
+						Line += FString::Printf(TEXT(" %3d/%3d/%3.1f"), FMath::RoundToInt(100.0 * Above / Count), FMath::RoundToInt(100.0 * Thick / Count), 100.0 * Rolling / Count);
 					}
-					UE_LOG(LogTemp, Display, TEXT("FoamTimeline t=%2ds  %%>=0.004/%%>=0.1 per 5m band from X=-50:%s"), (Frame + 1) / 60, *Line);
+					UE_LOG(LogTemp, Display, TEXT("FoamTimeline t=%2ds  %%>=0.004/%%>=0.1/%%roller>=0.05 per 5m band from X=-50:%s"), (Frame + 1) / 60, *Line);
 				}
 				if ((Frame % 30) == 0)
 				{
@@ -1695,16 +1706,23 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			// Read back simulation RT summary to verify compute shaders wrote real water & foam
 			if (SwashActor->SurfaceRT && SwashActor->FoamRT && SwashActor->SandStateRT)
 			{
-				TArray<FLinearColor> SurfVals, FoamVals, SandVals;
+				TArray<FLinearColor> SurfVals, FoamVals, SandVals, RollerVals;
 				SwashActor->SurfaceRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(SurfVals);
 				SwashActor->FoamRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(FoamVals);
 				SwashActor->SandStateRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(SandVals);
-				float MaxDepth = 0.0f, MaxFoam = 0.0f, MaxWet = 0.0f;
+				if (SwashActor->RollerRT) { SwashActor->RollerRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(RollerVals); }
+				float MaxDepth = 0.0f, MaxFoam = 0.0f, MaxWet = 0.0f, MaxRoller = 0.0f, MaxCarrier = 0.0f;
 				for (const FLinearColor& C : SurfVals) { MaxDepth = FMath::Max(MaxDepth, C.G); }
 				for (const FLinearColor& C : FoamVals) { MaxFoam = FMath::Max(MaxFoam, C.R); }
 				for (const FLinearColor& C : SandVals) { MaxWet = FMath::Max(MaxWet, C.R); }
-				UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: SimCheck MaxDepth=%.3fm MaxFoam=%.3f MaxWet=%.3f (SurfSamples=%d)"),
-					MaxDepth, MaxFoam, MaxWet, SurfVals.Num());
+				for (const FLinearColor& C : RollerVals)
+				{
+					MaxRoller = FMath::Max(MaxRoller, C.B);
+					if (C.B >= 0.05f) { MaxCarrier = FMath::Max(MaxCarrier, FMath::Sqrt(C.R * C.R + C.G * C.G)); }
+				}
+				UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: SimCheck MaxDepth=%.3fm MaxFoam=%.3f MaxWet=%.3f MaxRoller=%.3f MaxRollerSpeed=%.2fm/s (SurfSamples=%d)"),
+					MaxDepth, MaxFoam, MaxWet, MaxRoller, MaxCarrier, SurfVals.Num());
+				const bool bRollerBand = RollerVals.Num() == FoamVals.Num();
 
 				// Foam profile across the shore: 16 bands along sim u (world +X, i.e. offshore -> beach).
 				const int32 N = FMath::RoundToInt(FMath::Sqrt(float(FoamVals.Num())));
@@ -1713,7 +1731,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 					const float X0 = SwashActor->GetActorLocation().X * 0.01f - 0.5f * SwashActor->SimExtentMeters;
 					for (int32 Band = 0; Band < 16; ++Band)
 					{
-						double SumR = 0, SumG = 0, SumDepth = 0; int32 Above = 0, Wet = 0, Count = 0;
+						double SumR = 0, SumG = 0, SumDepth = 0; int32 Above = 0, Wet = 0, Rolling = 0, Count = 0;
 						for (int32 y = 0; y < N; ++y)
 						{
 							for (int32 x = Band * N / 16; x < (Band + 1) * N / 16; ++x)
@@ -1721,11 +1739,12 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 								const FLinearColor& F = FoamVals[y * N + x];
 								SumR += F.R; SumG += F.G; Above += F.R >= 0.004f ? 1 : 0; ++Count;
 								if (SurfVals[y * N + x].G > 0.004f) { SumDepth += SurfVals[y * N + x].G; ++Wet; }
+								Rolling += bRollerBand && RollerVals[y * N + x].B >= 0.05f;
 							}
 						}
-						UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: FoamBand X=%6.1fm density=%.4f above0.004=%5.1f%% bubbles=%.4f depth=%.2fm wet=%5.1f%%"),
+						UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: FoamBand X=%6.1fm density=%.4f above0.004=%5.1f%% bubbles=%.4f depth=%.2fm wet=%5.1f%% roller=%4.1f%%"),
 							X0 + (Band + 0.5f) * SwashActor->SimExtentMeters / 16.0f, SumR / Count, 100.0 * Above / Count, SumG / Count,
-							Wet ? SumDepth / Wet : 0.0, 100.0 * Wet / Count);
+							Wet ? SumDepth / Wet : 0.0, 100.0 * Wet / Count, 100.0 * Rolling / Count);
 					}
 				}
 			}

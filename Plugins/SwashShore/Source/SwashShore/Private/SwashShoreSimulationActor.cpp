@@ -140,6 +140,7 @@ void ASwashShoreSimulationActor::EnsureRenderTargets()
 	EnsureRT(this, SandStateRT, TEXT("RT_SwashSandState"), GridSize, RTF_RGBA16f, TA_Clamp);
 	EnsureRT(this, FFTDisplacementRT, TEXT("RT_SwashFFTDisp"), FSwashSimulationGPUResources::FFTSize, RTF_RGBA16f, TA_Wrap);
 	EnsureRT(this, FFTNormalRT, TEXT("RT_SwashFFTNormal"), FSwashSimulationGPUResources::FFTSize, RTF_RGBA16f, TA_Wrap);
+	EnsureRT(this, RollerRT, TEXT("RT_SwashRoller"), GridSize, RTF_RGBA16f, TA_Clamp);
 }
 
 void ASwashShoreSimulationActor::ResetSimulation()
@@ -357,6 +358,7 @@ void ASwashShoreSimulationActor::PushMaterialParameters()
 		if (SandStateRT) { MID->SetTextureParameterValue(TEXT("SwashSandStateTex"), SandStateRT); }
 		if (FFTDisplacementRT) { MID->SetTextureParameterValue(TEXT("SwashFFTDispTex"), FFTDisplacementRT); }
 		if (FFTNormalRT) { MID->SetTextureParameterValue(TEXT("SwashFFTNormalTex"), FFTNormalRT); }
+		if (RollerRT) { MID->SetTextureParameterValue(TEXT("SwashRollerTex"), RollerRT); }
 	};
 
 	if (TargetOcean && TargetOcean->GetWaterBodyComponent())
@@ -457,6 +459,7 @@ void ASwashShoreSimulationActor::StepSimulation(float DeltaSeconds)
 	FrameInput.SandStateRT = SandStateRT ? SandStateRT->GameThread_GetRenderTargetResource() : nullptr;
 	FrameInput.FFTDisplacementRT = FFTDisplacementRT ? FFTDisplacementRT->GameThread_GetRenderTargetResource() : nullptr;
 	FrameInput.FFTNormalRT = FFTNormalRT ? FFTNormalRT->GameThread_GetRenderTargetResource() : nullptr;
+	FrameInput.RollerRT = RollerRT ? RollerRT->GameThread_GetRenderTargetResource() : nullptr;
 
 	FSwashSimulationRenderer::EnqueueSimulationStep(GPUResources, MoveTemp(FrameInput));
 

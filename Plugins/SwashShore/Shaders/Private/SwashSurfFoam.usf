@@ -1,6 +1,15 @@
 // Copyright UnrealShore. Adapted from Zicore/swash (MIT) surf.wgsl.
 // Computes breaking bore detection, obstacle splash, foam advection & decay, dual-phase drifting foam UVs,
 // rock/solid waterline climb, and writes SurfaceRT & FoamRT for Unreal Water & Landscape materials.
+//
+// Breaking roller (upstream 4b8e6a3, 8af6e75), once per frame after the solver:
+//   CS_FrontCompose  the surface before the faces (Base), plus per block of cells the steep drops of water in it (Front)
+//   CS_RollerSpread  finds the fronts, their jump speed and strength, spreads each back over its face (Zone)
+//                    and carries the roller in its own moving frame (Roller)
+//   CS_SurfFoam      the roller's local intensity on the face refills foam, carries it over the backwash and
+//                    takes the drift along; RT_SwashRoller hands carrier and intensity to the foam look
+// Upstream's faces pass, which redraws the bore over a face whose width follows its height, is not ported:
+// CS_SurfFoam only evaluates the intensity part of front_face.
 
 #include "/Engine/Public/Platform.ush"
 #include "/Plugin/SwashShore/Private/SwashCommon.ush"
@@ -19,6 +28,7 @@ uint DriftResetMask;
 uint ResetFlag;
 float2 SimOriginMeters;
 uint RaftBlock; // cells per raft-velocity block (~37 cm)
+uint FrontBlock; // cells per front block (2, 4 or 8, ~28-38 cm)
 
 uint ImpulseCount;
 float4 ImpulsePosRadLift[SWASH_MAX_IMPULSES];
@@ -32,7 +42,17 @@ Texture2D<float> SolidHeightTex;
 Texture2D<float4> SandStateTex;
 Texture2D<float4> RaftInTex;  // previous frame's raft velocity, premultiplied (vel * wet, wet)
 Texture2D<float4> FlowInTex;  // this frame's flow (CS_Raft input)
+Texture2D<float2> BaseInTex;   // surface before the faces: (level m, depth m); exposed stone -1 - depth
+Texture2D<float4> FrontInTex;  // per front block: (high, low) relative to sea level, steepest slope, angle towards the low side
+Texture2D<float4> ZoneInTex;   // per front block, premultiplied (height * w, facing * w, w); spread: last frame's, foam: this frame's
+Texture2D<float4> RollerInTex; // per front block, premultiplied (velocity * w, strength * w, w); likewise
 SamplerState LinearClampSampler;
+
+RWTexture2D<float2> BaseOutTex;
+RWTexture2D<float4> FrontOutTex;
+RWTexture2D<float4> ZoneOutTex;
+RWTexture2D<float4> RollerOutTex;
+RWTexture2D<float4> RollerRenderOutTex; // per cell: xy = roller carrier velocity (m/s), z = local intensity, w = strength
 
 RWTexture2D<float4> FoamOutTex;
 RWTexture2D<float4> DriftOutTex;
@@ -130,6 +150,467 @@ float4 SwashDriftNear(float2 p, float4 c)
 	return lerp(c, DriftInTex.SampleLevel(LinearClampSampler, p, 0.0f), wet);
 }
 
+// ---------------------------------------------------------------------------
+// Breaking roller (upstream surf.wgsl compose / spread / front_face at 339d120).
+// The solver captures a bore as a step one or two cells wide. Per block of cells compose notes the steep
+// drops of water, spread finds the fronts among them, measures their jump speed and strength across the
+// shallow-water jump, and carries the roller with the bore. The roller's intensity on the face then
+// entrains air in CS_SurfFoam. None of it feeds back into the solver.
+// ---------------------------------------------------------------------------
+#define SWASH_STONE_FILM 0.004f
+#define SWASH_FRONT_WET 0.004f
+#define SWASH_FRONT_REACH 1.1f  // widest face in metres
+#define SWASH_FRONT_SPREAD 5    // blocks around a block that spread looks at
+#define SWASH_FRONT_TAPS 20     // most taps along a face
+#define SWASH_FRONT_SLOPE 0.2f  // only drops at least this steep count; swell stays far below
+#define SWASH_FRONT_LIFT 64.0f  // levels go into atomics as the bits of a positive float, which sort like the floats
+#define SWASH_TURN_SPEED 1.22f  // foam_TURN_SPEED: overturning surface relative to the bore
+#define SWASH_TURN_PERIOD 0.40f // foam_TURN_PERIOD
+
+float SwashSandAt(int2 j)
+{
+	float2 uv = (float2(j) + 0.5f) / float(GridSize);
+	return TerrainHeightTex.SampleLevel(LinearClampSampler, uv, 0.0f) + SandStateTex.SampleLevel(LinearClampSampler, uv, 0.0f).w;
+}
+
+// Upstream on_stone: the bed is raised by a stone (the solver's bed is max(sand, stone top), see CS_WaterPrepare).
+bool SwashOnStone(int2 j, float4 s)
+{
+	return s.w > SwashSandAt(j) + 0.015f;
+}
+
+// Upstream free_column for a static heightfield: (level, depth), where a stone column with less than a film
+// of water on it carries depth -1, so no front runs across exposed rock.
+float2 SwashFreeColumn(int2 j)
+{
+	j = clamp(j, int2(0, 0), int2(GridSize - 1, GridSize - 1));
+	float4 s = WaterStateTex[j];
+	float level = s.x + s.w;
+	if (s.x < SWASH_STONE_FILM && SwashOnStone(j, s))
+	{
+		return float2(level, -1.0f);
+	}
+	return float2(level, s.x);
+}
+
+// Upstream compose_cell: wet cells are lightly smoothed, dry cells next to water extend it into steep banks
+// and into exposed rock. Negative depth (-1 - depth) stops a front at that contact line.
+float2 SwashComposeCell(int2 i)
+{
+	float2 C = SwashFreeColumn(i);
+	if (C.y > SWASH_DRY)
+	{
+		float z = 0.0f, h = 0.0f, w = 0.0f;
+		[unroll]
+		for (int y = -1; y <= 1; ++y)
+		{
+			[unroll]
+			for (int x = -1; x <= 1; ++x)
+			{
+				float2 s = SwashFreeColumn(i + int2(x, y));
+				// A sheet spilling from above this column is not part of its surface.
+				if (s.y > SWASH_DRY && s.x - s.y <= C.x)
+				{
+					float k = float((2 - abs(x)) * (2 - abs(y)));
+					z += k * s.x;
+					h += k * s.y;
+					w += k;
+				}
+			}
+		}
+		// At a ledge the neighbouring water can be much deeper and lower. Smooth the level, but measure the
+		// sheet from the actual lip of the stone.
+		if (SwashOnStone(i, AtWater(i)))
+		{
+			float lip = C.x - C.y;
+			float sheet = max(z / w - lip, SWASH_STONE_FILM);
+			return float2(lip + sheet, sheet);
+		}
+		return float2(z / w, h / w);
+	}
+
+	static const int2 ring[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
+	bool solid = C.y < 0.0f;
+	float z = 0.0f, h = 0.0f, w = 0.0f;
+	for (int r = 1; r <= 2; ++r)
+	{
+		[unroll]
+		for (int k = 0; k < 8; ++k)
+		{
+			float2 s = SwashFreeColumn(i + ring[k] * r);
+			if (s.y > 0.002f || (solid && s.y >= 0.0f))
+			{
+				float share = (s.y <= SWASH_DRY) ? 0.12f : 1.0f;
+				z += share * s.x;
+				h += share * s.y;
+				w += share;
+			}
+		}
+		if (w > 0.0f)
+		{
+			break;
+		}
+	}
+	// Beyond the contact line upstream relaxes the hidden interior from last frame's surface, which only its
+	// drawn faces need. Here the interior keeps the stone's own level.
+	if (solid && w == 0.0f)
+	{
+		return float2(C.x, -1.0f);
+	}
+	float sand = SwashSandAt(i);
+	if (w == 0.0f)
+	{
+		return float2(sand, 0.0f);
+	}
+	z /= w;
+	h /= w;
+	if (solid)
+	{
+		return float2(z, -1.0f - h);
+	}
+	float bank = smoothstep(0.0f, 0.03f, sand - z);
+	return float2(lerp(sand, z, bank), h * bank);
+}
+
+struct FSwashFrontSum
+{
+	float High;
+	float Low;
+	float Steep;
+	float2 Dir;
+};
+
+// Two neighbouring cells (level, depth) along an axis. Only a steep drop from water counts: dry sand rising
+// out of still water is no front, and exposed rocks (negative depth) never are.
+void SwashFrontPair(inout FSwashFrontSum s, float2 a, float2 b, float2 axis)
+{
+	if (min(a.y, b.y) < 0.0f)
+	{
+		return;
+	}
+	float d = b.x - a.x;
+	float2 top = (d > 0.0f) ? b : a;
+	if (top.y < SWASH_FRONT_WET || abs(d) < SWASH_FRONT_SLOPE * Dx)
+	{
+		return;
+	}
+	s.High = max(s.High, top.x);
+	s.Low = min(s.Low, min(a.x, b.x));
+	s.Steep = max(s.Steep, abs(d) / Dx);
+	s.Dir += axis * d * abs(d);
+}
+
+groupshared float2 FrontCells[64];
+groupshared uint FrontHigh[16];  // one slot per front block of this 8 x 8 group: (8 / FrontBlock)^2 <= 16
+groupshared uint FrontLow[16];
+groupshared uint FrontSteep[16];
+groupshared int FrontDir[32];
+
+// The surface before the faces, plus per block of cells the steep drops of water in it: highest and lowest
+// level involved, steepest slope, and the angle of the direction towards the low side. Levels are stored
+// relative to sea level, so the half-float front map keeps centimetres at any world height.
+[numthreads(8, 8, 1)]
+void CS_FrontCompose(uint3 Gid : SV_DispatchThreadID, uint3 LocalId : SV_GroupThreadID, uint LocalIndex : SV_GroupIndex)
+{
+	int2 i = int2(Gid.xy);
+	bool inside = Gid.x < GridSize && Gid.y < GridSize;
+	float2 c = inside ? SwashComposeCell(i) : float2(0.0f, -1.0f);
+	if (inside)
+	{
+		BaseOutTex[i] = c;
+	}
+
+	if (LocalIndex < 16u)
+	{
+		FrontHigh[LocalIndex] = 0u;
+		FrontLow[LocalIndex] = 0xffffffffu;
+		FrontSteep[LocalIndex] = 0u;
+		FrontDir[2u * LocalIndex] = 0;
+		FrontDir[2u * LocalIndex + 1u] = 0;
+	}
+	FrontCells[LocalIndex] = c;
+	GroupMemoryBarrierWithGroupSync();
+
+	// Every cell pairs with its neighbours in +x and +y. Across workgroups use the unsmoothed level.
+	FSwashFrontSum s;
+	s.High = -1e4f;
+	s.Low = 1e4f;
+	s.Steep = 0.0f;
+	s.Dir = float2(0.0f, 0.0f);
+	int last = int(GridSize) - 1;
+	if (inside && i.x < last)
+	{
+		float2 r = (LocalId.x < 7u) ? FrontCells[LocalIndex + 1u] : SwashFreeColumn(i + int2(1, 0));
+		SwashFrontPair(s, c, r, float2(1.0f, 0.0f));
+	}
+	if (inside && i.y < last)
+	{
+		float2 r = (LocalId.y < 7u) ? FrontCells[LocalIndex + 8u] : SwashFreeColumn(i + int2(0, 1));
+		SwashFrontPair(s, c, r, float2(0.0f, 1.0f));
+	}
+	uint2 block = LocalId.xy / FrontBlock;
+	uint slot = block.x + (8u / FrontBlock) * block.y;
+	if (s.Steep > 0.0f)
+	{
+		uint ignored;
+		InterlockedMax(FrontHigh[slot], asuint(s.High - SeaLevelMeters + SWASH_FRONT_LIFT), ignored);
+		InterlockedMin(FrontLow[slot], asuint(max(s.Low - SeaLevelMeters + SWASH_FRONT_LIFT, 0.0f)), ignored);
+		InterlockedMax(FrontSteep[slot], asuint(s.Steep), ignored);
+		int ignoredI;
+		InterlockedAdd(FrontDir[2u * slot], int(round(s.Dir.x * 1e6f)), ignoredI);
+		InterlockedAdd(FrontDir[2u * slot + 1u], int(round(s.Dir.y * 1e6f)), ignoredI);
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	if (inside && all((LocalId.xy % FrontBlock) == uint2(0u, 0u)))
+	{
+		float steep = asfloat(FrontSteep[slot]);
+		float2 dir = float2(float(FrontDir[2u * slot]), float(FrontDir[2u * slot + 1u]));
+		float4 t = float4(-1e4f, 1e4f, 0.0f, 0.0f);
+		if (steep > 0.0f)
+		{
+			t = float4(asfloat(FrontHigh[slot]) - SWASH_FRONT_LIFT, asfloat(FrontLow[slot]) - SWASH_FRONT_LIFT,
+			           steep, (dot(dir, dir) > 0.0f) ? atan2(-dir.y, -dir.x) : 0.0f);
+		}
+		FrontOutTex[Gid.xy / FrontBlock] = t;
+	}
+}
+
+// The lip in the swash stays short. Over water the roller spreads to a mean face angle of about 20 degrees in
+// developed surf.
+float SwashFrontWidth(float height, float strength)
+{
+	return clamp(lerp(1.5f, 2.7f, strength) * height + 0.05f, 2.5f * Dx, SWASH_FRONT_REACH);
+}
+
+// Sample on opposite sides of the jump, out of the one or two cells where the solver resolves it. Shallow-water
+// jump speed relative to the high water, plus its current. Only flow converging over wet ground can sustain a
+// roller: no white wall on a bank, across a stone, on a retreating step or at the edge running up the sand.
+float2 SwashFrontMotion(int2 b, float2 dir, float height)
+{
+	float2 size = float2(GridSize, GridSize);
+	float2 centre = (float2(b) + 0.5f) * float(FrontBlock);
+	float2 offset = dir * float(FrontBlock);
+	float4 high = WaterStateTex.SampleLevel(LinearClampSampler, (centre - offset) / size, 0.0f);
+	float4 low = WaterStateTex.SampleLevel(LinearClampSampler, (centre + offset) / size, 0.0f);
+	float jump = min(height, max(high.x + high.w - low.x - low.w, 0.0f));
+	float h = max(high.x, 0.01f);
+	float ahead = max(h - jump, 0.0f);
+	float speed = dot(high.yz, dir) + sqrt(0.5f * Gravity * ahead * (h + ahead) / h);
+	// A shallow but fast backwash still feeds the collision. Count its velocity head, limited by the supply
+	// of water left above the bed.
+	float backwash = max(-dot(low.yz, dir), 0.0f);
+	float feed = low.x + min(2.0f * low.x, backwash * backwash / (2.0f * Gravity));
+	float strength = smoothstep(0.05f, 0.20f, jump) * smoothstep(0.01f, 0.07f, feed)
+	               * smoothstep(0.12f, 0.55f, dot(high.yz - low.yz, dir)) * smoothstep(0.15f, 0.7f, speed);
+	// Port: the same depth limit and edge fade as `breaking` in CS_SurfFoam. Without dispersion the solver
+	// steepens offshore swell into fronts that pass every test above; only a crest standing a good share of
+	// the still-water depth above sea level carries a roller.
+	float crestOverDepth = (high.x + high.w - SeaLevelMeters) / max(SeaLevelMeters - high.w, 0.05f);
+	strength *= smoothstep(0.18f, 0.40f, crestOverDepth);
+	float2 local = (centre - 0.5f * size) * Dx;
+	float edgeMargin = 0.5f * Dx * size.x - max(abs(local.x), abs(local.y));
+	strength *= smoothstep(2.0f, 14.0f, edgeMargin);
+	return float2(clamp(speed, 0.0f, 6.0f), strength);
+}
+
+groupshared float4 FrontRaw[400];    // 20 x 20 blocks: what spread covers, plus one around
+groupshared float4 FrontFound[324];  // 18 x 18: height, direction and speed
+groupshared float FrontStrength[324];
+groupshared uint FrontSeen;
+
+// Finds the fronts, then carries every one back over the width of its face and a little forward. Output is
+// premultiplied by the weight w, so interpolating between blocks and frames stays unbiased:
+// Zone (height * w, facing * w, w), Roller (velocity * w, strength * w, w).
+[numthreads(8, 8, 1)]
+void CS_RollerSpread(uint3 GroupId : SV_GroupID, uint3 LocalId : SV_GroupThreadID, uint LocalIndex : SV_GroupIndex)
+{
+	uint2 blockDims;
+	ZoneOutTex.GetDimensions(blockDims.x, blockDims.y);
+	int2 blocks = int2(blockDims);
+	int2 corner = int2(GroupId.xy * 8u) - SWASH_FRONT_SPREAD - 1;
+	if (LocalIndex == 0u)
+	{
+		FrontSeen = 0u;
+	}
+	for (uint k = LocalIndex; k < 400u; k += 64u)
+	{
+		int2 q = corner + int2(int(k % 20u), int(k / 20u));
+		bool inBlocks = all(q >= int2(0, 0)) && all(q < blocks);
+		FrontRaw[k] = inBlocks ? FrontInTex[q] : float4(-1e4f, 1e4f, 0.0f, 0.0f);
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	// A front lies in a block where the water is steep. Its height is the drop from the block or the one behind
+	// it to the block or the one ahead, so a step across a border is measured whole.
+	for (uint k2 = LocalIndex; k2 < 324u; k2 += 64u)
+	{
+		int x = int(k2 % 18u) + 1;
+		int y = int(k2 / 18u) + 1;
+		float4 c = FrontRaw[y * 20 + x];
+		float2 dir = float2(cos(c.w), sin(c.w));
+		int2 toward = int2(round(dir * 1.2f));
+		float4 behind = FrontRaw[(y - toward.y) * 20 + x - toward.x];
+		float4 ahead = FrontRaw[(y + toward.y) * 20 + x + toward.x];
+		// Swell and the rings of a thrown pebble are far below these slopes.
+		float height = smoothstep(0.35f, 0.9f, c.z) * max(max(c.x, behind.x) - min(c.y, ahead.y) - 0.015f, 0.0f);
+		float2 motion = float2(0.0f, 0.0f);
+		if (height > 0.05f)
+		{
+			motion = SwashFrontMotion(corner + int2(x, y), dir, height);
+		}
+		FrontFound[k2] = float4(height, dir, motion.x);
+		FrontStrength[k2] = motion.y;
+		if (height > 0.004f)
+		{
+			uint ignored;
+			InterlockedOr(FrontSeen, 1u, ignored);
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	int2 b = int2(GroupId.xy * 8u + LocalId.xy);
+	uint seen = FrontSeen;
+	if (any(b >= blocks))
+	{
+		return;
+	}
+	float fresh = (ResetFlag != 0u) ? 1.0f : 1.0f - exp(-FrameDt / 0.048f);
+	if (seen == 0u)
+	{
+		ZoneOutTex[b] = ZoneInTex[b] * (1.0f - fresh);
+		RollerOutTex[b] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+		return;
+	}
+	float span = Dx * float(FrontBlock);
+	int reach = min(int(ceil(SWASH_FRONT_REACH / span + 1.75f)), SWASH_FRONT_SPREAD);
+	float coverage = 0.0f;
+	float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	float3 moving = float3(0.0f, 0.0f, 0.0f);
+	for (int y = -reach; y <= reach; ++y)
+	{
+		for (int x = -reach; x <= reach; ++x)
+		{
+			int j = (int(LocalId.y) + SWASH_FRONT_SPREAD + y) * 18 + int(LocalId.x) + SWASH_FRONT_SPREAD + x;
+			float4 f = FrontFound[j];
+			if (f.x < 0.004f)
+			{
+				continue;
+			}
+			// From the front's block to this one: behind it up to the width of its face, ahead only to the
+			// next block, so the toe itself lies well inside.
+			float2 r = -float2(float(x), float(y)) * span;
+			float strength = FrontStrength[j];
+			float width = SwashFrontWidth(f.x, strength);
+			float w = (1.0f - smoothstep(width + 0.75f * span, width + 1.75f * span, length(r)))
+			        * (1.0f - smoothstep(0.75f * span, 1.75f * span, dot(r, f.yz)));
+			// Favour strong nearby drops without letting one tall block set the height and direction of an
+			// entire stretch of crest, then lose it to another in one frame.
+			float weight = w * f.x * f.x / (1.0f + dot(r, r) / (span * span));
+			coverage = max(coverage, w);
+			sum += float4(f.xyz, 1.0f) * weight;
+			moving += float3(f.yz * f.w, strength) * weight;
+		}
+	}
+	float inv = 1.0f / max(sum.w, 1e-8f);
+	float3 next = moving * inv;
+	// Follow the bore, even against the backwash. The shape only needs a few frames of memory, the entrained
+	// air builds and drains over a fraction of a turnover.
+	float2 uv = (float2(b) + 0.5f - next.xy * next.z * (FrameDt / span)) / float2(blocks);
+	float4 before = ZoneInTex.SampleLevel(LinearClampSampler, uv, 0.0f);
+	float4 prior = RollerInTex.SampleLevel(LinearClampSampler, uv, 0.0f);
+	float charge = (ResetFlag != 0u) ? 1.0f : 1.0f - exp(-FrameDt / 0.12f);
+	ZoneOutTex[b] = lerp(before, sum * (coverage * inv), fresh);
+	RollerOutTex[b] = lerp(prior, float4(next, 1.0f) * coverage, charge);
+}
+
+// Coverage tapers the roller's strength at its edges, but not its velocity.
+float3 SwashFrontRoller(float2 uv)
+{
+	float4 r = SampleSmooth(RollerInTex, uv);
+	return float3(r.xy / max(r.w, 0.01f), r.z);
+}
+
+// Unresolved eddies travel with the same turnover as the clusters of fresh foam (foam_turn in SwashFoamLook.ush:
+// two overlapping intervals, each phase replaced at zero weight).
+float SwashFrontEddy(float2 p, float2 velocity, float time, float scale, float period)
+{
+	float t = time / period;
+	float a = frac(t) - 0.5f;
+	float b = frac(t + 0.5f) - 0.5f;
+	float w = smoothstep(0.0f, 0.5f, abs(a));
+	float2 travel = velocity * period;
+	float2 pa = (p - a * travel) * scale + 31.0f * frac(floor(t) * 0.618034f);
+	float2 pb = (p - b * travel) * scale + 47.0f * frac(floor(t + 0.5f) * 0.414214f) + 71.0f;
+	float2 weights = normalize(float2(1.0f - w, w));
+	return dot(weights, float2(SwashGNoise(pa), SwashGNoise(pb)));
+}
+
+// Upstream front_face, intensity only: the drawn surface is not reshaped here. The share of a stretch along the
+// direction of travel that is still high water gives the drop on each tap; each drop carries a roller, fullest
+// a third of the way up the face. Returns (intensity, propagation speed) and the roller sampled at the cell.
+float2 SwashFrontFace(int2 i, float2 uv, float2 size, float time, out float3 roll)
+{
+	roll = float3(0.0f, 0.0f, 0.0f);
+	float2 c = BaseInTex[i];
+	if (c.y < 0.0f)
+	{
+		return float2(0.0f, 0.0f);
+	}
+	float4 zn = SampleSmooth(ZoneInTex, uv);
+	if (zn.w < 0.01f)
+	{
+		return float2(0.0f, 0.0f);
+	}
+	float height = zn.x / zn.w;
+	float2 facing = zn.yz / zn.w;
+	// Where fronts facing different ways meet, the direction is unsure: leave it alone.
+	float sure = smoothstep(0.35f, 0.7f, length(facing)) * smoothstep(0.004f, 0.02f, height);
+	float2 dir = facing / max(length(facing), 1e-6f);
+	roll = SwashFrontRoller(uv);
+	float strength = roll.z * sure * smoothstep(0.005f, 0.06f, c.y);
+	bool stone = SwashOnStone(i, AtWater(i));
+	float width = SwashFrontWidth(height, strength);
+	// The aerated front reaches past the solver jump into the oncoming water. Keep the one-sided profile over
+	// stone ledges.
+	float lead = stone ? 0.0f : width * 0.16f * strength;
+	// Taps a fixed distance apart, the last one covering what is left of the width.
+	float gap = max(1.2f * Dx, width / float(SWASH_FRONT_TAPS));
+	int taps = min(int(ceil(width / gap)), SWASH_FRONT_TAPS);
+	float body = 0.0f;
+	float overturn = 0.0f;
+	float2 held = c;
+	for (int k = 0; k < taps; ++k)
+	{
+		float nearD = float(k) * gap;
+		float farD = min(nearD + gap, width);
+		float tapAt = 0.5f * (nearD + farD) - lead;
+		float2 q = BaseInTex.SampleLevel(LinearClampSampler, uv + dir * (tapAt / (Dx * size.x)), 0.0f);
+		// Through a stone the level in front of it holds; the filtered depth tells how much of the tap lies in one.
+		float2 next = lerp(float2(q.x, max(q.y, 0.0f)), held, clamp(-q.y, 0.0f, 1.0f));
+		float t = nearD / width;
+		float bell = (held.x - next.x) * (6.75f * t * (1.0f - t) * (1.0f - t));
+		body += bell;
+		overturn += bell * 1.4f * (1.0f - t);
+		held = next;
+	}
+	float core = strength * clamp(body / max(height, 0.05f), 0.0f, 1.0f);
+	float surge = 0.0f;
+	float chop = 0.0f;
+	if (core > 0.001f)
+	{
+		float2 p = (float2(i) + 0.5f - 0.5f * size) * Dx;
+		// The first moment of the drops gives the position of the jump. Sample the large surge there so the
+		// whole face bulges together; only the shorter folds race down the slope and overtake the foot.
+		float centre = clamp(1.0f - overturn / (1.4f * body), 0.0f, 1.0f);
+		float2 jumpAt = p + dir * (centre * width - lead);
+		surge = SwashFrontEddy(jumpAt, roll.xy, time, 1.8f, 0.95f);
+		chop = SwashFrontEddy(p, roll.xy * SWASH_TURN_SPEED, time, 5.5f, SWASH_TURN_PERIOD);
+	}
+	float intensity = strength * clamp(overturn / max(height, 0.05f), 0.0f, 1.0f) * max(1.0f + 0.55f * surge + 0.62f * chop, 0.0f);
+	return float2(intensity, (strength > 0.005f) ? length(roll.xy) : 0.0f);
+}
+
 [numthreads(8, 8, 1)]
 void CS_SurfFoam(uint3 Gid : SV_DispatchThreadID)
 {
@@ -190,11 +671,35 @@ void CS_SurfFoam(uint3 Gid : SV_DispatchThreadID)
 	float2 backUv = uv - surfaceVel * dt / (Dx * size.x);
 	float4 f = max(SampleSharp(FoamInTex, backUv, size), float4(0.0f, 0.0f, 0.0f, 0.0f));
 
-	// Foam accumulation from convergence, breaking bores, solid slams, and advancing swash tip
+	// The solver jump is only a few cells wide. On a bore, entrain air across the turning face instead.
+	// Replenish towards the local capacity in about 50 ms, independent of cell size and even when the water
+	// keeps pace with the bore. Once shed, the foam just drifts and decays. Weak ripples and the swash still
+	// make foam directly where the water rises.
+	float3 roll;
+	float2 face = SwashFrontFace(i, uv, size, SimTime + FrameDt, roll);
+	float direct = breaking;
+	float2 carry = float2(0.0f, 0.0f);
+	float follow = 0.0f;
+	if (face.y > 0.0f && h > SWASH_DRY)
+	{
+		carry = roll.xy;
+		follow = 0.85f * smoothstep(0.0f, 0.45f, face.x);
+		// The top of the roller runs over the returning current. Take the foam it brings from the same
+		// upstream point as its pattern. Suspended sand and bubbles underneath still follow the mean flow.
+		float2 origin = uv - carry * dt / (Dx * size);
+		f.x = lerp(f.x, FoamInTex.SampleLevel(LinearClampSampler, origin, 0.0f).x, follow);
+		direct *= 1.0f - smoothstep(0.0f, 0.65f, roll.z) * smoothstep(0.005f, 0.06f, h);
+		float2 capacity = float2(1.1f * FoamGain, 0.6f) * face.x;
+		float2 fill = max(capacity - f.xy, float2(0.0f, 0.0f)) * (1.0f - exp(-dt / 0.05f));
+		f.xy += fill;
+	}
+
+	// Only free-floating foam gathers where the underlying flow converges. Then breaking bores, solid slams
+	// and the advancing swash tip.
 	float div = (C.y - W.y + C.z - No.z) / Dx;
-	f.x *= 1.0f - clamp(div * dt, -0.10f, 0.10f) * smoothstep(0.0f, 0.01f, h);
-	f.x += (breaking * FoamGain * 9.5f + slam * 2.5f + tip * 1.9f) * dt;
-	f.y += (breaking * 5.2f + slam * 1.7f) * dt;
+	f.x *= 1.0f - (1.0f - follow) * clamp(div * dt, -0.10f, 0.10f) * smoothstep(0.0f, 0.01f, h);
+	f.x += (direct * FoamGain * 9.5f + slam * 2.5f + tip * 1.9f) * dt;
+	f.y += (direct * 5.2f + slam * 1.7f) * dt;
 	// Suspended sand stirred up in shallow fast surf
 	f.z += smoothstep(0.32f, 1.4f, speed) * smoothstep(0.65f, 0.03f, h) * smoothstep(SWASH_DRY, 0.01f, h) * 1.15f * dt;
 
@@ -273,7 +778,9 @@ void CS_SurfFoam(uint3 Gid : SV_DispatchThreadID)
 	float4 rf = SampleSmooth(RaftInTex, (float2(i) + 0.5f) / (float(RaftBlock) * raftSize));
 	float along = max(max(smoothstep(SWASH_DRY, 0.004f, h), bSolid ? 1.0f : 0.0f), smoothstep(0.5f, 0.9f, rf.z)) * smoothstep(0.02f, 0.1f, rf.z);
 	float2 raftVel = lerp(surfaceVel, rf.xy / max(rf.z, 1e-3f), SWASH_RAFT_FOLLOW * along);
-	float2 upstream = uv - raftVel * dt / (Dx * size);
+	// On the turning face the pattern goes with the roller, like the foam itself.
+	float2 drifting = lerp(raftVel, carry, follow);
+	float2 upstream = uv - drifting * dt / (Dx * size);
 
 	// Where the pattern is still drawn out, it slips. The reach grows with the step so the slip per
 	// second does not depend on the frame rate.
@@ -284,7 +791,7 @@ void CS_SurfFoam(uint3 Gid : SV_DispatchThreadID)
 	float4 dW = SwashDriftNear(upstream - float2(o.x, 0.0f), dC);
 	float4 dS = SwashDriftNear(upstream + float2(0.0f, o.y), dC);
 	float4 dN = SwashDriftNear(upstream - float2(0.0f, o.y), dC);
-	float4 dNext = SwashDriftRelax(dC, dE, dW, dS, dN, reach) + float4(raftVel, raftVel) * dt;
+	float4 dNext = SwashDriftRelax(dC, dE, dW, dS, dN, reach) + float4(drifting, drifting) * dt;
 
 	// A phase restarts from zero everywhere, wet or dry: foam that floats still or lies on the sand then
 	// carries the same pattern in both phases, and no border forms between cells wet or dry at the reset.
@@ -304,6 +811,9 @@ void CS_SurfFoam(uint3 Gid : SV_DispatchThreadID)
 	FoamOutTex[i] = f;
 	DriftOutTex[i] = dNext;
 	FlowOutTex[i] = float4(vel, max(breaking, 0.8f * slam), rise);
+	// For the foam look (fresh clusters in the roller's frame, foam_turn) and later the spray: the carrier is
+	// the roller's velocity wherever its face lies, the intensity is the overturn on this cell.
+	RollerRenderOutTex[i] = (ResetFlag != 0u) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : float4(roll.xy, face.x, roll.z);
 }
 
 // ---------------------------------------------------------------------------

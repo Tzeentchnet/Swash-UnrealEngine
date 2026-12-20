@@ -33,6 +33,7 @@ In-game captures (standalone game, 1920×1080), taken with the capture tour desc
 3. **Breaking Bore Foam, Splash & Rock Wetline (`SwashSurfFoam.usf`)**:
    - Detects breaking wave bores via surface-rise celerity vs local gravity wave speed, solid obstacle slams (`SwashSolid` boulders), and advancing swash tips (`CS_SurfFoam`). A depth limit (crest height above sea level ≥ ~0.2–0.4 of the still-water depth) keeps the dispersion-free solver from reading steepened offshore swell as breaking.
    - Advects foam, subsurface bubbles, suspended sediment, and rock wetlines (`Foam.a` climb height) via Catmull-Rom 9-tap sharp advection, rendered in `M_SwashOcean` using UE `MSM_SingleLayerWater`.
+   - Breaking roller ported from upstream (`CS_FrontCompose`, `CS_RollerSpread`): steep drops are found per ~31 cm block. Each front's speed comes from the shallow-water jump condition, and its strength needs converging flow over wet ground. The roller is spread back over a face whose width follows its height and carried in its own moving frame. On the turning face foam refills within ~50 ms and rides over the backwash with the roller, and `RT_SwashRoller` lets the foam look draw fresh clusters in the roller's frame.
    - Foam look ported from upstream's `foam.wgsl` (`SwashFoamLook.ush`): the foam density is compared against a baked, drift-advected lace, with millimetre-scale bubble rafts, large domes and a sub-pixel response table. These look-up textures are baked on the GPU once per process at level start (`SwashFoamBake.usf`, `USwashFoamTextureSubsystem`, about half a second) instead of being stored as assets.
 4. **Wet Sand, Swash Marks & Deformable Topography (`SwashSandSim.usf`)**:
    - Tracks pore saturation wetness (`Sand.r`), capillary wicking, patchy drainage, stranded swash-mark foam lace (`Sand.g`), infiltration/exfiltration seepage (`Sand.b`), and interactive sand height deltas (`Sand.a`) with moisture-dependent angle-of-repose slumping (`CS_SandUpdate`).
@@ -61,7 +62,7 @@ UnrealShore/
 │       ├── M_SwashBoulder.uasset
 │       ├── SM_GraniteBoulder.uasset
 │       ├── T_SwashFoamPlaceholder.uasset  (stand-in until the foam textures are baked at runtime)
-│       └── RT_Swash*.uasset (Surface, Foam, Drift, SandState, FFTDisp, FFTNormal)
+│       └── RT_Swash*.uasset (Surface, Foam, Drift, SandState, FFTDisp, FFTNormal, Roller)
 ├── Docs/
 │   ├── Phase1_Realism_Plan.md, Phase2_Foam_Spray_Plan.md, Shore_Simulation_Literature.md
 │   └── Screenshots/01_shoreline_overview.png .. 05_offshore_fft_horizon.png
@@ -138,7 +139,7 @@ The log ends with `MaterialCheck M_SwashOcean Errors=0 ShaderMapComplete=1` (and
 & "<UE_ROOT>\Engine\Binaries\Win64\UnrealEditor-Cmd.exe" "<PROJECT>" -run=SwashDemoBuilder -SkipBuild -CaptureScreenshots -AllowCommandletRendering -RenderOffscreen -unattended -nop4 -nosplash -NoSound
 ```
 - Steps the GPU simulation for 14.5 s without re-saving assets, logs `SimCheck` (max depth, foam, wetness) and a `FoamBand` foam/depth profile across the shore, and writes five captures to `Saved/SwashDemoCaptures` (`-OutputDir=<folder>` to change).
-- Add `-FoamTimeline` to step 60 s instead and log the share of offshore cells with foam every second (useful when tuning breaking).
+- Add `-FoamTimeline` to step 60 s instead and log the share of offshore cells with foam, and with a breaking roller, every second (useful when tuning breaking).
 - The captures use `SceneCapture2D`, which lights the `SingleLayerWater` surface differently from the game (some views show the water black). Judge the look in the editor or the standalone game.
 
 **In-game captures (the README screenshots):** run the standalone game with `-SwashCaptureTour`. It holds a fixed camera at the five demo views, digs the sand channel and splashes it for shot 4, saves each view with `HighResShot` at 1920×1080 (the rendered scene only, no UI or on-screen messages) and quits after about 46 s:

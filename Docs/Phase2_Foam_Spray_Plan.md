@@ -106,6 +106,17 @@ Bake pipeline per layer: seed discs → relax (24–60 iterations) → rasterize
 
 ## 4. Step 3: Breaking Roller
 
+**Status: first pass done.** Not yet judged at length in the running game. Differences from the plan below:
+- **Block size in metres, not cells.** Upstream sizes front blocks at 28–38 cm (4 cells on its finer grid). At our 15.6 cm cells that is `FrontBlock = 2` (31 cm), picked from {2, 4, 8} by the renderer. A 4×4 block would be 62 cm and sample the jump twice as far out.
+- **Passes:**
+  - `CS_FrontCompose` writes the transient composed surface `Swash.SurfaceBase` (RG32F; exposed stone, meaning raised bed with less than a 4 mm film, has depth `−1 − h`) and the per-block `Swash.Fronts`. Front levels are stored relative to sea level, so the half-float map keeps centimetres at any world height.
+  - `CS_RollerSpread` writes the persistent ping-pong `ZoneState` and `RollerState` (`ceil(GridSize / FrontBlock)`², RGBA16F).
+  - `CS_SurfFoam` evaluates the intensity half of upstream `front_face` (taps along the face, surge and chop eddies) without reshaping the surface, and writes `RT_SwashRoller` (carrier velocity, intensity, strength).
+- **Depth-limited roller.** `front_motion` strength gets the same crest-over-depth gate (`smoothstep(0.18, 0.40, …)`) and edge fade as `breaking`, or the dispersion-free solver's steepened offshore swell would grow rollers. Over 60 s of `-FoamTimeline` the roller (intensity ≥ 0.05) covers 0% of every band from X = −50 to −5 m and up to 2.6% of the −5 to 0 m band as each bore arrives. Peak intensity is 0.58, peak carrier speed 2.9 m/s.
+- **Hidden stone interior.** Beyond the contact line `compose_cell` keeps the stone's own level instead of relaxing last frame's surface. Only upstream's drawn faces need that.
+- **Look:** `SwashFoamShade` takes the roller, so `foam_turn` draws fresh clusters in the roller's frame. `M_SwashOcean` samples `RT_SwashRoller`.
+- **Diagnostics:** `SimCheck` logs `MaxRoller` and `MaxRollerSpeed`, `FoamBand` logs a `roller` share, and `-FoamTimeline` lines carry a third number per band, the roller share.
+
 Port from `surf.wgsl` at HEAD. The `faces` pass that reshapes the drawn bore is not needed at first.
 - **Front detection** in a new block reduction after compose: per 4×4-cell block, the highest and lowest level across steep (`> 0.2`) drops from water, the steepest slope, and the drop direction (groupshared atomics on float bits).
 - **`CS_RollerSpread`**: find fronts and their jump speed `u·n + sqrt(g/2 · h_ahead (h + h_ahead) / h)`. Strength needs converging flow over wet ground. Spread each front back over its face width `clamp(lerp(1.5, 2.7, strength) · height + 0.05, 2.5 Dx, 1.1 m)`. Advect the previous roller in its own frame (memory ~0.12 s). Write persistent `RollerState` (velocity·w, strength, coverage) and `ZoneState`.
