@@ -1,6 +1,7 @@
 // Copyright UnrealShore. The texture bakes port Zicore/swash src/render/spray/optics.ts and veil.wgsl (MIT).
 
 #include "SwashSprayAssets.h"
+#include "SwashSimulationTypes.h"
 
 #include "SwashDemoAssetUtils.h"
 
@@ -42,8 +43,8 @@ class UNiagaraNodeParameterMapBase;
 
 namespace SwashSprayAssetsPrivate
 {
-	/** Launches the surf can make in one frame: SwashSprayLaunchCapacity in SwashSimulationRenderer.h. */
-	static constexpr int32 LaunchesPerFrame = 6144;
+	/** Launches the surf can make in one frame: SwashSprayLaunchCapacity in SwashSimulationTypes.h. */
+	static constexpr int32 LaunchesPerFrame = SwashSprayLaunchCapacity;
 
 	// ------------------------------------------------------------------------------------------------ phase (optics.ts)
 
@@ -308,7 +309,7 @@ namespace SwashSprayAssetsPrivate
 			return nullptr;
 		}
 
-		UNiagaraScript* Script = SwashDemoHelpers::CreateOrReplaceAsset<UNiagaraScript>(TEXT("/Game/Swash"), AssetName);
+		UNiagaraScript* Script = SwashDemoHelpers::CreateDemoAsset<UNiagaraScript>(AssetName);
 		Script->Usage = ENiagaraScriptUsage::Module;
 		if (FVersionedNiagaraScriptData* Data = Script->GetLatestScriptData())
 		{
@@ -355,8 +356,7 @@ namespace SwashSprayAssetsPrivate
 
 		Script->SetLatestSource(Source);
 		UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: ModuleCheck %s Nodes=%d LinkFailures=%d"), *AssetName, Graph->Nodes.Num(), W.Failures);
-		SwashDemoHelpers::SaveAssetPackage(Script);
-		return Script;
+		return W.Failures == 0 ? Script : nullptr;
 	}
 
 	static UNiagaraNodeOutput* FindOutputNode(UNiagaraGraph* Graph, ENiagaraScriptUsage Usage)
@@ -377,7 +377,7 @@ namespace SwashSprayAssetsPrivate
 	{
 		if (!Script)
 		{
-			return 0;
+			return 1;
 		}
 		int32 Errors = 0;
 		for (const FNiagaraCompileEvent& Event : Script->GetVMExecutableData().LastCompileEvents)
@@ -426,7 +426,7 @@ UTexture2D* SwashSprayAssets::BakeDropPhaseTexture()
 	UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: DropPhase forward=%.3f side(90)=%.4f rainbow(138)=%.4f back=%.4f"),
 		Table[0 * 4 + 1], Table[(Size / 2) * 4 + 1], Table[int32(138.0f / 180.0f * Size) * 4 + 1], Table[(Size - 1) * 4 + 1]);
 
-	UTexture2D* Tex = SwashDemoHelpers::CreateOrReplaceAsset<UTexture2D>(TEXT("/Game/Swash"), TEXT("T_SwashDropPhase"));
+	UTexture2D* Tex = SwashDemoHelpers::CreateDemoAsset<UTexture2D>(TEXT("T_SwashDropPhase"));
 	Tex->PreEditChange(nullptr);
 	Tex->Source.Init(Size, 1, 1, 1, TSF_RGBA16F, reinterpret_cast<const uint8*>(Pixels.GetData()));
 	Tex->SRGB = false;
@@ -437,7 +437,6 @@ UTexture2D* SwashSprayAssets::BakeDropPhaseTexture()
 	Tex->Filter = TF_Bilinear;
 	Tex->NeverStream = true;
 	Tex->PostEditChange();
-	SwashDemoHelpers::SaveAssetPackage(Tex);
 	return Tex;
 }
 
@@ -469,7 +468,7 @@ UTexture2D* SwashSprayAssets::BakeVeilTexture()
 		}
 	});
 
-	UTexture2D* Tex = SwashDemoHelpers::CreateOrReplaceAsset<UTexture2D>(TEXT("/Game/Swash"), TEXT("T_SwashSprayVeil"));
+	UTexture2D* Tex = SwashDemoHelpers::CreateDemoAsset<UTexture2D>(TEXT("T_SwashSprayVeil"));
 	Tex->PreEditChange(nullptr);
 	Tex->Source.Init(Size, Size, 1, 1, TSF_BGRA8, reinterpret_cast<const uint8*>(Pixels.GetData()));
 	Tex->SRGB = false;
@@ -480,13 +479,12 @@ UTexture2D* SwashSprayAssets::BakeVeilTexture()
 	Tex->Filter = TF_Trilinear;
 	Tex->NeverStream = true;
 	Tex->PostEditChange();
-	SwashDemoHelpers::SaveAssetPackage(Tex);
 	return Tex;
 }
 
 UMaterial* SwashSprayAssets::BuildSprayMaterial(UMaterialParameterCollection* MPC, UTexture2D* PhaseTex, UTexture2D* VeilTex)
 {
-	UMaterial* Mat = SwashDemoHelpers::CreateOrReplaceAsset<UMaterial>(TEXT("/Game/Swash"), TEXT("M_SwashSpray"));
+	UMaterial* Mat = SwashDemoHelpers::CreateDemoAsset<UMaterial>(TEXT("M_SwashSpray"));
 	Mat->BlendMode = BLEND_Translucent;
 	Mat->SetShadingModel(MSM_Unlit);
 	Mat->SetMaterialUsage(MATUSAGE_NiagaraSprites);
@@ -554,7 +552,6 @@ UMaterial* SwashSprayAssets::BuildSprayMaterial(UMaterialParameterCollection* MP
 
 	Mat->PreEditChange(nullptr);
 	Mat->PostEditChange();
-	SwashDemoHelpers::SaveAssetPackage(Mat);
 	return Mat;
 }
 
@@ -634,7 +631,7 @@ UNiagaraSystem* SwashSprayAssets::BuildSpraySystem(UMaterialInterface* SprayMate
 		return nullptr;
 	}
 
-	UNiagaraSystem* System = SwashDemoHelpers::CreateOrReplaceAsset<UNiagaraSystem>(TEXT("/Game/Swash"), TEXT("NS_SwashSpray"));
+	UNiagaraSystem* System = SwashDemoHelpers::CreateDemoAsset<UNiagaraSystem>(TEXT("NS_SwashSpray"));
 	UNiagaraSystemFactoryNew::InitializeSystem(System, true);
 
 	// An empty emitter, copied into the system without a parent; the copy is then set up in place.
@@ -703,6 +700,5 @@ UNiagaraSystem* SwashSprayAssets::BuildSpraySystem(UMaterialInterface* SprayMate
 		+ LogScriptCompile(TEXT("GPUCompute"), Data->GetGPUComputeScript());
 	UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: NiagaraCheck NS_SwashSpray Errors=%d Valid=%d"), Errors, System->IsValid() ? 1 : 0);
 
-	SwashDemoHelpers::SaveAssetPackage(System);
-	return System;
+	return Errors == 0 && System->IsValid() ? System : nullptr;
 }

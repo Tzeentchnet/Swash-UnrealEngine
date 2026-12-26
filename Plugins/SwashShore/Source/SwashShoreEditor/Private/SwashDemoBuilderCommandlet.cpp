@@ -46,6 +46,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "RenderingThread.h"
 #include "ShaderCompiler.h"
@@ -71,7 +72,7 @@ namespace SwashDemoHelpers
 		ETextureRenderTargetFormat Format,
 		TextureAddress AddressMode)
 	{
-		UTextureRenderTarget2D* RT = CreateOrReplaceAsset<UTextureRenderTarget2D>(TEXT("/Game/Swash"), AssetName);
+		UTextureRenderTarget2D* RT = CreateDemoAsset<UTextureRenderTarget2D>(AssetName);
 		RT->RenderTargetFormat = Format;
 		RT->ClearColor = FLinearColor::Black;
 		RT->bAutoGenerateMips = false;
@@ -82,7 +83,6 @@ namespace SwashDemoHelpers
 		RT->SRGB = false;
 		RT->InitAutoFormat(Size, Size);
 		RT->UpdateResourceImmediate(true);
-		SaveAssetPackage(RT);
 		return RT;
 	}
 
@@ -94,14 +94,13 @@ namespace SwashDemoHelpers
 	{
 		TArray<FFloat16Color> Pixels;
 		Pixels.Init(FFloat16Color(FLinearColor::Transparent), 16);
-		UTexture2D* Tex = CreateOrReplaceAsset<UTexture2D>(TEXT("/Game/Swash"), TEXT("T_SwashFoamPlaceholder"));
+		UTexture2D* Tex = CreateDemoAsset<UTexture2D>(TEXT("T_SwashFoamPlaceholder"));
 		Tex->PreEditChange(nullptr);
 		Tex->Source.Init(4, 4, 1, 1, TSF_RGBA16F, reinterpret_cast<const uint8*>(Pixels.GetData()));
 		Tex->SRGB = false;
 		Tex->CompressionSettings = TC_HDR;
 		Tex->MipGenSettings = TMGS_NoMipmaps;
 		Tex->PostEditChange();
-		SaveAssetPackage(Tex);
 		return Tex;
 	}
 
@@ -276,7 +275,7 @@ namespace SwashDemoHelpers
 		UTextureRenderTarget2D* RollerRT,
 		UTexture2D* FoamPlaceholder)
 	{
-		UMaterial* Mat = CreateOrReplaceAsset<UMaterial>(TEXT("/Game/Swash"), TEXT("M_SwashOcean"));
+		UMaterial* Mat = CreateDemoAsset<UMaterial>(TEXT("M_SwashOcean"));
 		Mat->MaterialDomain = MD_Surface;
 		Mat->BlendMode = BLEND_Opaque;
 		Mat->SetShadingModel(MSM_SingleLayerWater);
@@ -338,22 +337,17 @@ namespace SwashDemoHelpers
 			float domainMask = smoothstep(0.0f, rimCm * 0.85f, edgeDistCm);
 
 			float seaZ = SeaTime.x;
-			float simTime = SeaTime.y;
-			float swellAmp = SeaTime.z * 0.42f;
-			float period = max(SeaTime.w, 3.0f);
-
-			// Offshore primary cnoidal-like swell wave matching SwashWaterWaves orientation (-9 deg)
-			float2 worldM = WorldPos.xy * 0.01f;
-			float kOff = 0.168f;
-			float omega = 6.2831853f / period;
-			float2 dir0 = float2(0.9877f, -0.1564f);
-			float phase = dot(dir0 * kOff, worldM) - omega * simTime;
-			float offshoreSwellCm = swellAmp * (cos(phase) + 0.16f * cos(2.0f * phase) + 0.03f * cos(3.0f * phase));
-
-			// Secondary crossing wave
-			float2 dir1 = float2(0.74f, 0.67f);
-			float phase1 = dot(dir1 * (kOff * 1.15f), worldM) - (omega * 1.15f) * simTime + 1.1f;
-			offshoreSwellCm += swellAmp * 0.30f * cos(phase1);
+			float4 packed[SWASH_SWELL_COUNT] = { Wave0, Wave1, Wave2, Wave3, Wave4, Wave5,
+				Wave6, Wave7, Wave8, Wave9, Wave10, Wave11 };
+			float4 waves[SWASH_SWELL_COUNT], amps[SWASH_SWELL_COUNT];
+			[unroll] for (int i = 0; i < SWASH_SWELL_COUNT; ++i)
+			{
+				// Phase includes the simulation clock. Only the height is needed here.
+				waves[i] = float4(packed[i].xy, 0, packed[i].w);
+				amps[i] = float4(packed[i].z, 0, 0, 0);
+			}
+			float offshoreSwellCm = 100.0f * EvaluateCnoidalSwell(
+				WorldPos.xy * 0.01f, 0, Spectrum.x, Spectrum.y, waves, amps).Height;
 
 			float3 fftDispCm = FFTDisp.xyz * 100.0f;
 			float insideDepthM = Surf.g;
@@ -368,22 +362,19 @@ namespace SwashDemoHelpers
 			return float3(fftDispCm.x * chopWeight, fftDispCm.y * chopWeight, targetZ - WorldPos.z);
 		)");
 
-		auto* WPONode = AddCustomNode(
-			Mat,
-			TEXT("SwashOceanWPO"),
-			CMOT_Float3,
-			WPOCode,
-			{
-				{ TEXT("WorldPos"), WorldPos },
-				{ TEXT("OriginExtent"), MPCOrigin },
-				{ TEXT("SeaTime"), MPCSea },
-				{ TEXT("DriftFoam"), MPCFoam },
-				{ TEXT("Surf"), SurfSample },
-				{ TEXT("Foam"), FoamSample },
-				{ TEXT("FFTDisp"), FFTDispSample }
-			},
-			{},
-			-220, -280);
+		TArray<TPair<FName, UMaterialExpression*>> WPOInputs = {
+			{ TEXT("WorldPos"), WorldPos }, { TEXT("OriginExtent"), MPCOrigin },
+			{ TEXT("SeaTime"), MPCSea }, { TEXT("DriftFoam"), MPCFoam },
+			{ TEXT("Surf"), SurfSample }, { TEXT("Foam"), FoamSample }, { TEXT("FFTDisp"), FFTDispSample },
+			{ TEXT("Spectrum"), AddMPCParam(Mat, MPC, TEXT("SwashSpectrum"), -1200, -400) }
+		};
+		for (int32 Index = 0; Index < SwashSwellCount; ++Index)
+		{
+			WPOInputs.Emplace(FName(*FString::Printf(TEXT("Wave%d"), Index)),
+				AddMPCParam(Mat, MPC, FName(*FString::Printf(TEXT("SwashWave%d"), Index)), -1200, -300 + Index * 90));
+		}
+		auto* WPONode = AddCustomNode(Mat, TEXT("SwashOceanWPO"), CMOT_Float3, WPOCode, WPOInputs, {}, -220, -280);
+		WPONode->IncludeFilePaths.Add(TEXT("/Plugin/SwashShore/Private/SwashCommon.ush"));
 
 		// Pixel Shading Custom Node (BaseColor, Roughness, Normal, Scattering, Absorption, Caustics, Opacity, Emissive).
 		// The foam is upstream's baked foam look (SwashFoamLook.ush, from Zicore/swash foam.wgsl).
@@ -533,7 +524,6 @@ namespace SwashDemoHelpers
 		Mat->SetMaterialUsage(MATUSAGE_Water);
 		Mat->PreEditChange(nullptr);
 		Mat->PostEditChange();
-		SaveAssetPackage(Mat);
 		return Mat;
 	}
 
@@ -543,7 +533,7 @@ namespace SwashDemoHelpers
 		UTextureRenderTarget2D* FoamRT,
 		UTextureRenderTarget2D* SandStateRT)
 	{
-		UMaterial* Mat = CreateOrReplaceAsset<UMaterial>(TEXT("/Game/Swash"), TEXT("M_SwashBeachLandscape"));
+		UMaterial* Mat = CreateDemoAsset<UMaterial>(TEXT("M_SwashBeachLandscape"));
 		Mat->MaterialDomain = MD_Surface;
 		Mat->BlendMode = BLEND_Opaque;
 		Mat->SetShadingModel(MSM_DefaultLit);
@@ -900,7 +890,6 @@ namespace SwashDemoHelpers
 
 		Mat->PreEditChange(nullptr);
 		Mat->PostEditChange();
-		SaveAssetPackage(Mat);
 		return Mat;
 	}
 
@@ -908,7 +897,7 @@ namespace SwashDemoHelpers
 		UMaterialParameterCollection* MPC,
 		UTextureRenderTarget2D* FoamRT)
 	{
-		UMaterial* Mat = CreateOrReplaceAsset<UMaterial>(TEXT("/Game/Swash"), TEXT("M_SwashBoulder"));
+		UMaterial* Mat = CreateDemoAsset<UMaterial>(TEXT("M_SwashBoulder"));
 		Mat->MaterialDomain = MD_Surface;
 		Mat->BlendMode = BLEND_Opaque;
 		Mat->SetShadingModel(MSM_DefaultLit);
@@ -963,14 +952,13 @@ namespace SwashDemoHelpers
 
 		Mat->PreEditChange(nullptr);
 		Mat->PostEditChange();
-		SaveAssetPackage(Mat);
 		return Mat;
 	}
 
 	// Builds a procedural coastal granite boulder UStaticMesh with collision so SwashSolid traces hit its true shape.
 	static UStaticMesh* BuildGraniteBoulderMesh(UMaterialInterface* RockMat)
 	{
-		UStaticMesh* Mesh = CreateOrReplaceAsset<UStaticMesh>(TEXT("/Game/Swash"), TEXT("SM_GraniteBoulder"));
+		UStaticMesh* Mesh = CreateDemoAsset<UStaticMesh>(TEXT("SM_GraniteBoulder"));
 
 		// Subdivided icosphere (3 subdivisions => 642 verts, 1280 tris)
 		TArray<FVector3f> Verts;
@@ -1102,7 +1090,6 @@ namespace SwashDemoHelpers
 			BS->InvalidatePhysicsData();
 			BS->CreatePhysicsMeshes();
 		}
-		SaveAssetPackage(Mesh);
 		return Mesh;
 	}
 
@@ -1159,6 +1146,190 @@ namespace SwashDemoHelpers
 				RHICmdList.EndFrame();
 			});
 		FlushRenderingCommands();
+	}
+
+	static bool IsFiniteColor(const FLinearColor& C)
+	{
+		return FMath::IsFinite(C.R) && FMath::IsFinite(C.G) && FMath::IsFinite(C.B) && FMath::IsFinite(C.A);
+	}
+
+	static bool ReadField(UTextureRenderTarget2D* Target, int32 Size, TArray<FLinearColor>& Values)
+	{
+		auto* Resource = Target ? Target->GameThread_GetRenderTargetResource() : nullptr;
+		if (!Resource || !Resource->ReadLinearColorPixels(Values, FReadSurfaceDataFlags(RCM_MinMax))
+			|| Values.Num() != Size * Size || Values.ContainsByPredicate([](const auto& C) { return !IsFiniteColor(C); }))
+		{
+			UE_LOG(LogTemp, Error, TEXT("SwashDemoBuilder: failed, incomplete or nonfinite readback for %s"), *GetNameSafe(Target));
+			return false;
+		}
+		return true;
+	}
+
+	static bool ValidateDemo(UWorld* World, ASwashShoreSimulationActor*& Sim, AWaterZone*& Zone)
+	{
+		int32 Tagged = 0;
+		for (TActorIterator<AActor> It(World); It; ++It)
+		{
+			if (auto* Candidate = Cast<ASwashShoreSimulationActor>(*It))
+			{
+				if (Sim) { UE_LOG(LogTemp, Error, TEXT("Multiple Swash simulations")); return false; }
+				Sim = Candidate;
+			}
+			if (It->IsA<AWaterZone>()) { Zone = CastChecked<AWaterZone>(*It); }
+			Tagged += It->ActorHasTag(TEXT("SwashSolid"));
+		}
+		if (!Sim || !Zone || !Zone->GetWaterMeshComponent() || !Sim->TargetOcean || !Sim->TargetLandscape
+			|| !Sim->TargetMPC || !Sim->SpraySystem || !Tagged || !Sim->TargetOcean->GetWaterBodyComponent()
+			|| !Cast<USwashWaterWaves>(Sim->TargetOcean->GetWaterWaves()))
+		{
+			UE_LOG(LogTemp, Error, TEXT("SwashDemoBuilder: missing simulation, zone, ocean, Swash waves, landscape, collection, spray or tagged rocks"));
+			return false;
+		}
+		const FString Root = FPackageName::GetLongPackagePath(Sim->TargetMPC->GetPackage()->GetName());
+		auto Check = [&Root](UObject* Object, const TCHAR* Name)
+		{
+			if (!Object || Object->GetPackage()->GetName() != Root / Name)
+			{
+				UE_LOG(LogTemp, Error, TEXT("SwashDemoBuilder: expected %s/%s, found %s"), *Root, Name, *GetPathNameSafe(Object));
+				return false;
+			}
+			return true;
+		};
+		if (!Check(Sim->TargetMPC, TEXT("MPC_SwashShore")) || !Check(Sim->SpraySystem, TEXT("NS_SwashSpray"))
+			|| !Check(Sim->TargetOcean->GetWaterBodyComponent()->GetWaterMaterial(), TEXT("M_SwashOcean"))
+			|| !Check(Zone->GetWaterMeshComponent()->FarDistanceMaterial, TEXT("M_SwashOcean"))
+			|| !Check(Sim->TargetLandscape->LandscapeMaterial, TEXT("M_SwashBeachLandscape"))
+			|| !Check(Sim->SurfaceRT, TEXT("RT_SwashSurface")) || !Check(Sim->FoamRT, TEXT("RT_SwashFoam"))
+			|| !Check(Sim->DriftRT, TEXT("RT_SwashDrift")) || !Check(Sim->SandStateRT, TEXT("RT_SwashSandState"))
+			|| !Check(Sim->FFTDisplacementRT, TEXT("RT_SwashFFTDisp")) || !Check(Sim->FFTNormalRT, TEXT("RT_SwashFFTNormal"))
+			|| !Check(Sim->RollerRT, TEXT("RT_SwashRoller"))) { return false; }
+		for (TActorIterator<AStaticMeshActor> It(World); It; ++It)
+		{
+			if (It->ActorHasTag(TEXT("SwashSolid")) && !Check(It->GetStaticMeshComponent()->GetMaterial(0), TEXT("M_SwashBoulder")))
+			{
+				return false;
+			}
+		}
+		UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: validated %s, %d tagged solids, assets %s"), *World->GetName(), Tagged, *Root);
+		return true;
+	}
+
+	// Isolate a single downwind Fourier mode from the real GPU tile. For an inverse transform with
+	// positive twiddles, H(t+dt) rotates clockwise and horizontal displacement is +i times H.
+	static bool CheckFFT(ASwashShoreSimulationActor& Sim, bool bAlongY)
+	{
+		Sim.WindSettings.WindDirectionDegrees = bAlongY ? 90.0f : 0.0f;
+		Sim.WindSettings.WindSpeed = 9.0f;
+		Sim.WindSettings.ChoppyScale = 1;
+		constexpr int32 Size = 256;
+		constexpr int32 Mode = 5;
+		constexpr float Dt = 1.0f / 30.0f;
+		FVector2D H[2], D[2];
+		for (int32 Frame = 0; Frame < 2; ++Frame)
+		{
+			Sim.StepSimulation(Dt);
+			FlushRenderingCommands();
+			TArray<FLinearColor> Values;
+			if (!ReadField(Sim.FFTDisplacementRT, Size, Values)) { return false; }
+			H[Frame] = D[Frame] = FVector2D::ZeroVector;
+			for (int32 I = 0; I < Size; ++I)
+			{
+				const double Phase = -UE_TWO_PI * Mode * I / Size;
+				const FVector2D Weight(FMath::Cos(Phase), FMath::Sin(Phase));
+				for (int32 J = 0; J < Size; ++J)
+				{
+					const FLinearColor& C = Values[bAlongY ? I * Size + J : J * Size + I];
+					H[Frame] += Weight * C.B;
+					D[Frame] += Weight * (bAlongY ? C.G : C.R);
+				}
+			}
+		}
+		const double Angle = FMath::Atan2(H[0] ^ H[1], H[0] | H[1]);
+		const double K = UE_TWO_PI * Mode / Sim.WindSettings.PatchSizeMeters;
+		const double Expected = -Dt * FMath::Sqrt(9.81 * K * (1 + FMath::Square(K / 370.0)) * FMath::Tanh(K * Sim.SwellSettings.ShelfDepthMeters));
+		UE_LOG(LogTemp, Display, TEXT("Swash checks: wind %.0f phase %.6f expected %.6f"), Sim.WindSettings.WindDirectionDegrees, Angle, Expected);
+		return H[0].Size() > 0.01 && FMath::Abs(Angle - Expected) < 0.005
+			&& (D[0] - FVector2D(-H[0].Y, H[0].X)).Size() < H[0].Size() * 0.01;
+	}
+
+	// Exercises the same public entry points as Blueprint. The loaded world is discarded without saving.
+	static bool RunChecks(ASwashShoreSimulationActor& Sim)
+	{
+		Sim.bSpray = false;
+		Sim.SwellGain = 0;
+		Sim.SeepGain = 0;
+		Sim.ResetSimulation();
+		Sim.StepSimulation(0);
+		if (Sim.SimulatedTime != 0) { return false; }
+		Sim.SingleStep();
+		FlushRenderingCommands();
+		const int32 N = Sim.GridResolution;
+		TArray<FLinearColor> Clean, Water, Sand;
+		if (!ReadField(Sim.SurfaceRT, N, Clean)) { return false; }
+		TArray<int32> Cells;
+		Sim.ResetSimulation();
+		for (int32 I = 0; I < 17; ++I)
+		{
+			const int32 X = N / 4;
+			const int32 Y = (I + 2) * N / 21;
+			Cells.Add(Y * N + X);
+			const FVector Position = Sim.GetActorLocation() + FVector(X + 0.5 - N * 0.5, Y + 0.5 - N * 0.5, 0) * (100 * Sim.SimExtentMeters / N);
+			Sim.AddWaterImpulse(Position, 75, 12, FVector2D::ZeroVector, 0);
+			if (I < 9) { Sim.ModifySandHeight(Position, 75, -20); }
+		}
+		for (int32 Frame = 0; Frame < 3; ++Frame)
+		{
+			Sim.SingleStep();
+			FlushRenderingCommands();
+			if (!ReadField(Sim.SurfaceRT, N, Water) || !ReadField(Sim.SandStateRT, N, Sand)) { return false; }
+			for (int32 I = 0; I < Cells.Num(); ++I)
+			{
+				const int32 Cell = Cells[I];
+				const bool bLifted = Water[Cell].G - Clean[Cell].G > 0.04f;
+				const bool bDug = Sand[Cell].A < -0.1f;
+				if (bLifted != (I < Frame * 16) || bDug != (I < FMath::Min(9, Frame * 8)))
+				{
+					UE_LOG(LogTemp, Error, TEXT("Swash checks: frame %d command %d depth change %.5f sand %.5f"), Frame, I, Water[Cell].G - Clean[Cell].G, Sand[Cell].A);
+					return false;
+				}
+			}
+		}
+		Sim.ResetSimulation();
+		Sim.SingleStep();
+		FlushRenderingCommands();
+		if (!ReadField(Sim.SurfaceRT, N, Water) || !ReadField(Sim.SandStateRT, N, Sand)) { return false; }
+		for (int32 I = 0; I < Clean.Num(); ++I)
+		{
+			if (!Clean[I].Equals(Water[I], 1.e-5f) || Sand[I].A != 0) { return false; }
+		}
+
+		auto* Source = CastChecked<USwashWaterWaves>(Sim.TargetOcean->GetWaterWaves());
+		const FVector P(-2800, 240, 0);
+		if (Source->GetSimpleWaveHeightAtPosition(P, 110, 123) != 0) { return false; }
+		Sim.SwellGain = 1.25f;
+		Sim.SwellSettings.PeriodSeconds = 11;
+		Sim.SwellSettings.DirectionDegrees = 24;
+		Sim.SwellSettings.ShelfDepthMeters = 4;
+		Sim.SingleStep();
+		auto* Reference = NewObject<USwashWaterWaves>();
+		Reference->SwellSettings = Sim.SwellSettings;
+		Reference->SwellGain = Sim.SwellGain;
+		FVector Normal;
+		const float Expected = Reference->GetSimpleWaveHeightAtPosition(P, 1000, Sim.SimulatedTime);
+		if (!FMath::IsNearlyEqual(Source->GetWaveHeightAtPosition(P, 110, 123, Normal), Expected, 0.001f)
+			|| !FMath::IsNearlyEqual(Source->GetSimpleWaveHeightAtPosition(P, 110, 123), Expected, 0.001f)
+			|| Source->GetWaveAttenuationFactor(P, 110, 220) != 0.5f) { return false; }
+		Sim.BindOceanWaves();
+		if (Sim.TargetOcean->GetWaterWaves() == Source) { return false; }
+		AWaterBodyOcean* Original = Sim.TargetOcean;
+		Sim.TargetOcean = nullptr;
+		Sim.SingleStep();
+		if (Original->GetWaterWaves() != Source || Source->Driver.IsValid()) { return false; }
+		Sim.TargetOcean = Original;
+		Sim.SimExtentMeters -= 1;
+		Sim.SingleStep();
+		if (Sim.SimulatedTime > 0.017 || Sim.bTerrainStale) { return false; }
+		return CheckFFT(Sim, false) && CheckFFT(Sim, true);
 	}
 
 	static bool CaptureViewToPNG(
@@ -1226,6 +1397,11 @@ namespace SwashDemoHelpers
 		uint64 SumRGB = 0;
 		for (int32 idx = 0; idx < Width * Height; ++idx)
 		{
+			if (!IsFiniteColor(HDRPixels[idx]))
+			{
+				CaptureActor->Destroy();
+				return false;
+			}
 			FColor C = HDRPixels[idx].ToFColor(true); // sRGB encode
 			C.A = 255;
 			Pixels[idx] = C;
@@ -1243,7 +1419,7 @@ namespace SwashDemoHelpers
 		TArray64<uint8> PNGBytes;
 		FImageUtils::PNGCompressImageArray(Width, Height, Pixels, PNGBytes);
 		IFileManager::Get().MakeDirectory(*FPaths::GetPath(OutFilePath), true);
-		bool bSaved = FFileHelper::SaveArrayToFile(PNGBytes, *OutFilePath);
+		bool bSaved = SumRGB > 0 && !PNGBytes.IsEmpty() && FFileHelper::SaveArrayToFile(PNGBytes, *OutFilePath);
 
 		CaptureActor->Destroy();
 		return bSaved;
@@ -1260,8 +1436,30 @@ USwashDemoBuilderCommandlet::USwashDemoBuilderCommandlet()
 
 int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 {
-	const bool bBuildDemo = FParse::Param(*Params, TEXT("BuildDemo")) || !FParse::Param(*Params, TEXT("SkipBuild"));
+	const bool bBuildDemo = FParse::Param(*Params, TEXT("BuildDemo"));
+	const bool bRunChecks = FParse::Param(*Params, TEXT("RunChecks"));
 	const bool bCapture = FParse::Param(*Params, TEXT("CaptureScreenshots"));
+
+	if (bBuildDemo && (FParse::Param(*Params, TEXT("SkipBuild")) || FParse::Param(*Params, TEXT("ValidateOnly"))))
+	{
+		UE_LOG(LogTemp, Error, TEXT("-BuildDemo conflicts with -SkipBuild or -ValidateOnly"));
+		return 1;
+	}
+	if (FParse::Param(*Params, TEXT("ValidateOnly")) && (bCapture || bRunChecks))
+	{
+		UE_LOG(LogTemp, Error, TEXT("-ValidateOnly conflicts with -CaptureScreenshots or -RunChecks"));
+		return 1;
+	}
+	if (bRunChecks && (bBuildDemo || bCapture))
+	{
+		UE_LOG(LogTemp, Error, TEXT("Run -RunChecks separately from builds and captures"));
+		return 1;
+	}
+	if ((bBuildDemo || bCapture || bRunChecks) && !ASwashShoreSimulationActor::CanSimulate())
+	{
+		UE_LOG(LogTemp, Error, TEXT("SwashDemoBuilder: rendering required. Use -AllowCommandletRendering -RenderOffscreen with SM5 or newer."));
+		return 1;
+	}
 
 	// Ensure UWaterMeshComponent creates its SceneProxy immediately in commandlet captures without skipping for async PSO precaching
 	if (IConsoleVariable* PSOStrategyCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PSOPrecache.ProxyCreationStrategy")))
@@ -1277,7 +1475,35 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 	// -SprayDemo: a rocky reef in the inner surf under bigger swell and a fresh breeze, to show the spray.
 	const bool bSprayDemo = FParse::Param(*Params, TEXT("SprayDemo"));
 	const FString MapName = bSprayDemo ? TEXT("SwashSprayDemo") : TEXT("SwashBeachDemo");
-	const FString MapPackageName = TEXT("/Game/Maps/") + MapName;
+	FString SetName;
+	FParse::Value(*Params, TEXT("-SetName="), SetName);
+	if (bBuildDemo && SetName.IsEmpty()) { SetName = FGuid::NewGuid().ToString(EGuidFormats::Digits); }
+	for (const TCHAR C : SetName)
+	{
+		if (!FChar::IsAlnum(C) && C != TEXT('_'))
+		{
+			UE_LOG(LogTemp, Error, TEXT("SetName must contain only letters, digits or underscores"));
+			return 1;
+		}
+	}
+	const FString SetRoot = TEXT("/Game/SwashGenerated/") + SetName;
+	const FString MapPackageName = (SetName.IsEmpty() ? FString(TEXT("/Game")) : SetRoot) / TEXT("Maps") / MapName;
+	if (bBuildDemo)
+	{
+		using namespace SwashDemoHelpers;
+		StagedAssets.Reset();
+		AssetRoot = FParse::Param(*Params, TEXT("PluginContent")) ? TEXT("/SwashShore/Generated/") + SetName : SetRoot / TEXT("Runtime");
+		for (const FString& Root : { SetRoot, AssetRoot })
+		{
+			const FString Directory = FPackageName::LongPackageNameToFilename(Root);
+			if (!FPackageName::IsValidLongPackageName(Root) || FPaths::DirectoryExists(Directory) || FPaths::FileExists(Directory))
+			{
+				UE_LOG(LogTemp, Error, TEXT("SwashDemoBuilder: refusing existing or invalid output %s. Choose a new -SetName."), *Root);
+				return 1;
+			}
+		}
+		UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: staging %s with %s"), *MapPackageName, *AssetRoot);
+	}
 
 	FString OutputDir = FPaths::ProjectSavedDir() / TEXT("SwashDemoCaptures");
 	FParse::Value(*Params, TEXT("-OutputDir="), OutputDir);
@@ -1286,11 +1512,22 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		bBuildDemo ? 1 : 0, bCapture ? 1 : 0, *MapName, *OutputDir);
 
 	UWorld* World = nullptr;
+	ON_SCOPE_EXIT
+	{
+		if (World)
+		{
+			World->CleanupWorld();
+			World->RemoveFromRoot();
+		}
+		SwashDemoHelpers::StagedAssets.Reset();
+	};
+	ASwashShoreSimulationActor* ValidatedSim = nullptr;
+	AWaterZone* ValidatedZone = nullptr;
 
 	if (bBuildDemo)
 	{
 		// 1. Create MPC_SwashShore
-		UMaterialParameterCollection* MPC = SwashDemoHelpers::CreateOrReplaceAsset<UMaterialParameterCollection>(TEXT("/Game/Swash"), TEXT("MPC_SwashShore"));
+		UMaterialParameterCollection* MPC = SwashDemoHelpers::CreateDemoAsset<UMaterialParameterCollection>(TEXT("MPC_SwashShore"));
 		MPC->PreEditChange(nullptr);
 		auto AddVecParam = [MPC](const FName& Name, const FLinearColor& Default)
 		{
@@ -1309,8 +1546,12 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			AddVecParam(TEXT("SunDirection"), FLinearColor(float(ToSun.X), float(ToSun.Y), float(ToSun.Z), 0.0f));
 			AddVecParam(TEXT("SunRadiance"), FLinearColor::MakeFromColorTemperature(5200.0f) * 10.0f);
 		}
+		AddVecParam(TEXT("SwashSpectrum"), FLinearColor(2.2f, 1, 0, 0));
+		for (int32 Index = 0; Index < SwashSwellCount; ++Index)
+		{
+			AddVecParam(FName(*FString::Printf(TEXT("SwashWave%d"), Index)), FLinearColor::Transparent);
+		}
 		MPC->PostEditChange();
-		SwashDemoHelpers::SaveAssetPackage(MPC);
 
 		// 2. Create persistent RenderTarget assets
 		UTextureRenderTarget2D* SurfaceRT = SwashDemoHelpers::CreateSavedRenderTarget(TEXT("RT_SwashSurface"), 512, RTF_RGBA32f, TA_Clamp);
@@ -1339,34 +1580,45 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		}
 		for (UMaterial* Built : { OceanMat, LandscapeMat, BoulderMat, SprayMat })
 		{
-			const FMaterialResource* Res = Built ? Built->GetMaterialResource(GMaxRHIShaderPlatform) : nullptr;
+			FMaterialResource* Res = Built ? Built->GetMaterialResource(GMaxRHIShaderPlatform) : nullptr;
 			if (!Res)
 			{
-				continue;
+				UE_LOG(LogTemp, Error, TEXT("Missing material resource for %s"), *GetNameSafe(Built));
+				return 2;
+			}
+			// Editor shader maps may initially contain only on-demand permutations.
+			if (!Res->IsGameThreadShaderMapComplete())
+			{
+				Res->CacheShaders(EMaterialShaderPrecompileMode::Synchronous);
+				Res->FinishCompilation();
 			}
 			for (const FString& Err : Res->GetCompileErrors())
 			{
 				UE_LOG(LogTemp, Error, TEXT("SwashDemoBuilder: %s: %s"), *Built->GetName(), *Err);
 			}
 			UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: MaterialCheck %s Errors=%d ShaderMapComplete=%d"),
-				*Built->GetName(), Res->GetCompileErrors().Num(), Res->GetGameThreadShaderMap() ? 1 : 0);
+				*Built->GetName(), Res->GetCompileErrors().Num(), Res->IsGameThreadShaderMapComplete() ? 1 : 0);
+			const auto* ShaderMap = Res->GetGameThreadShaderMap();
+			if (!ShaderMap || !ShaderMap->IsValidForRendering() || !ShaderMap->CompiledSuccessfully() || Res->GetCompileErrors().Num())
+			{
+				UE_LOG(LogTemp, Error, TEXT("SwashDemoBuilder: no usable shader map for %s"), *Built->GetName());
+				return 2;
+			}
 		}
 
 		// The spray system, around the simulated square (component space of the simulation actor).
-		UNiagaraSystem* SpraySystem = SwashSprayAssets::BuildSpraySystem(SprayMat, FBox(FVector(-5000.0, -5000.0, -1500.0), FVector(5000.0, 5000.0, 2500.0)));
+		UNiagaraSystem* SpraySystem = SwashSprayAssets::BuildSpraySystem(SprayMat, FBox(FVector(-15000.0, -15000.0, -1500.0), FVector(15000.0, 15000.0, 2500.0)));
 
 		// 4. Create World & Save Map
-		FString MapFilePreDelete = FPackageName::LongPackageNameToFilename(MapPackageName, FPackageName::GetMapPackageExtension());
-		if (FPaths::FileExists(MapFilePreDelete))
-		{
-			IFileManager::Get().Delete(*MapFilePreDelete, false, true);
-		}
+		if (!SpraySystem || FPackageName::DoesPackageExist(MapPackageName)) { return 2; }
 		UPackage* MapPackage = CreatePackage(*MapPackageName);
 		World = UWorld::CreateWorld(EWorldType::Editor, false, FName(*MapName), MapPackage);
+		if (!World) { return 2; }
 		World->AddToRoot();
 
 		// 4A. Create WaterZone & WaterBodyOcean FIRST (deferred so bAffectsLandscape=false before WaterBrush triggers)
 		AWaterZone* WaterZone = World->SpawnActor<AWaterZone>(FVector(0.0f, 0.0f, 0.0f), FRotator::ZeroRotator);
+		if (!WaterZone) { return 2; }
 		WaterZone->SetZoneExtent(FVector2D(120000.0, 120000.0));
 		WaterZone->SetRenderTargetResolution(FIntPoint(512, 512));
 		if (UWaterMeshComponent* WaterMesh = WaterZone->GetWaterMeshComponent())
@@ -1378,6 +1630,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 
 		FTransform OceanXform(FRotator::ZeroRotator, FVector(0.0f, 0.0f, 0.0f));
 		AWaterBodyOcean* Ocean = World->SpawnActorDeferred<AWaterBodyOcean>(AWaterBodyOcean::StaticClass(), OceanXform);
+		if (!Ocean) { return 2; }
 		if (Ocean)
 		{
 			if (UWaterBodyOceanComponent* OceanComp = Cast<UWaterBodyOceanComponent>(Ocean->GetWaterBodyComponent()))
@@ -1436,6 +1689,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		}
 
 		ALandscape* Landscape = World->SpawnActor<ALandscape>(FVector(-HalfWorldCm, -HalfWorldCm, 0.0f), FRotator::ZeroRotator);
+		if (!Landscape) { return 2; }
 		Landscape->LandscapeMaterial = LandscapeMat;
 		Landscape->SetActorScale3D(FVector(100.0, 100.0, 100.0));
 
@@ -1559,6 +1813,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 
 		// 4E. Spawn ASwashShoreSimulationActor centered on the shoreline (-10m..+70m? Center at X = -10m so -50m offshore sandbar to +30m beach dunes!)
 		ASwashShoreSimulationActor* SwashActor = World->SpawnActor<ASwashShoreSimulationActor>(FVector(-1000.0f, 0.0f, 0.0f), FRotator::ZeroRotator);
+		if (!SwashActor) { return 2; }
 		SwashActor->SimExtentMeters = 80.0f;
 		SwashActor->GridResolution = 512;
 		SwashActor->SeaLevelZ = 0.0f;
@@ -1607,16 +1862,24 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: [3] Flush before SavePackage"));
 		FlushRenderingCommands();
 
-		// Save Map
+		if (!SwashDemoHelpers::ValidateDemo(World, ValidatedSim, ValidatedZone)) { return 2; }
+		for (UObject* Asset : SwashDemoHelpers::StagedAssets)
+		{
+			if (!SwashDemoHelpers::SaveAssetPackage(Asset)) { return 2; }
+		}
+
+		// Publish the map last.
 		UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: [4] SavePackage"));
 		World->SetFlags(RF_Public | RF_Standalone);
 		FString MapFile = FPackageName::LongPackageNameToFilename(MapPackageName, FPackageName::GetMapPackageExtension());
 		IFileManager::Get().MakeDirectory(*FPaths::GetPath(MapFile), true);
+		if (FPaths::FileExists(MapFile)) { return 2; }
 		FSavePackageArgs MapSaveArgs;
 		MapSaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
 		MapSaveArgs.SaveFlags = SAVE_None;
 		const bool bMapSaved = UPackage::SavePackage(MapPackage, World, *MapFile, MapSaveArgs);
 		UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: Saved=%d demo map to %s"), bMapSaved ? 1 : 0, *MapFile);
+		if (!bMapSaved) { return 2; }
 	}
 	else
 	{
@@ -1642,19 +1905,37 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 		}
 	}
 
-	if (bCapture && World)
+	if (!World || (!bBuildDemo && !SwashDemoHelpers::ValidateDemo(World, ValidatedSim, ValidatedZone)))
+	{
+		UE_LOG(LogTemp, Error, TEXT("SwashDemoBuilder: failed validation of %s"), *MapPackageName);
+		return 3;
+	}
+
+	if (bRunChecks)
 	{
 		World->UpdateWorldComponents(true, false);
+		if (!SwashDemoHelpers::RunChecks(*ValidatedSim))
+		{
+			UE_LOG(LogTemp, Error, TEXT("Swash simulation checks failed"));
+			return 6;
+		}
+		UE_LOG(LogTemp, Display, TEXT("Swash simulation checks passed"));
+	}
 
-		ASwashShoreSimulationActor* SwashActor = nullptr;
-		AWaterZone* WaterZone = nullptr;
-		for (TActorIterator<ASwashShoreSimulationActor> It(World); It; ++It) { SwashActor = *It; break; }
-		for (TActorIterator<AWaterZone> It(World); It; ++It) { WaterZone = *It; break; }
-
-		if (SwashActor)
+	if (bCapture)
+	{
+		World->UpdateWorldComponents(true, false);
+		ASwashShoreSimulationActor* SwashActor = ValidatedSim;
+		AWaterZone* WaterZone = ValidatedZone;
+		bool bCaptured = true;
 		{
 			SwashActor->EnsureRenderTargets();
 			SwashActor->CaptureTerrainAndSolids();
+			if (!SwashActor->SolidCells)
+			{
+				UE_LOG(LogTemp, Warning, TEXT("No solid coverage. This capture cannot validate rock interaction."));
+				if (FParse::Param(*Params, TEXT("RequireSolids"))) { return 4; }
+			}
 			SwashActor->ResetSimulation();
 
 			if (GShaderCompilingManager)
@@ -1674,9 +1955,8 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 				{
 					FlushRenderingCommands();
 					TArray<FLinearColor> F, R;
-					SwashActor->FoamRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(F);
-					if (SwashActor->RollerRT) { SwashActor->RollerRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(R); }
-					const bool bRoller = R.Num() == F.Num();
+					if (!SwashDemoHelpers::ReadField(SwashActor->FoamRT, SwashActor->GridResolution, F)
+						|| !SwashDemoHelpers::ReadField(SwashActor->RollerRT, SwashActor->GridResolution, R)) { return 4; }
 					const int32 N = FMath::RoundToInt(FMath::Sqrt(float(F.Num())));
 					FString Line;
 					for (int32 Band = 0; Band < 10; ++Band) // X -50 .. 0 m in 5 m bands
@@ -1687,7 +1967,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 							for (int32 x = Band * N / 16; x < (Band + 1) * N / 16; ++x)
 							{
 								const float D = F[y * N + x].R; Sum += D; Above += D >= 0.004f; Thick += D >= 0.1f; ++Count;
-								Rolling += bRoller && R[y * N + x].B >= 0.05f;
+								Rolling += R[y * N + x].B >= 0.05f;
 							}
 						}
 						Line += FString::Printf(TEXT(" %3d/%3d/%3.1f"), FMath::RoundToInt(100.0 * Above / Count), FMath::RoundToInt(100.0 * Thick / Count), 100.0 * Rolling / Count);
@@ -1709,13 +1989,16 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			}
 
 			// Read back simulation RT summary to verify compute shaders wrote real water & foam
-			if (SwashActor->SurfaceRT && SwashActor->FoamRT && SwashActor->SandStateRT)
 			{
-				TArray<FLinearColor> SurfVals, FoamVals, SandVals, RollerVals;
-				SwashActor->SurfaceRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(SurfVals);
-				SwashActor->FoamRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(FoamVals);
-				SwashActor->SandStateRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(SandVals);
-				if (SwashActor->RollerRT) { SwashActor->RollerRT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(RollerVals); }
+				TArray<FLinearColor> SurfVals, FoamVals, SandVals, RollerVals, Scratch;
+				const int32 Size = SwashActor->GridResolution;
+				if (!SwashDemoHelpers::ReadField(SwashActor->SurfaceRT, Size, SurfVals)
+					|| !SwashDemoHelpers::ReadField(SwashActor->FoamRT, Size, FoamVals)
+					|| !SwashDemoHelpers::ReadField(SwashActor->SandStateRT, Size, SandVals)
+					|| !SwashDemoHelpers::ReadField(SwashActor->RollerRT, Size, RollerVals)
+					|| !SwashDemoHelpers::ReadField(SwashActor->DriftRT, Size, Scratch)
+					|| !SwashDemoHelpers::ReadField(SwashActor->FFTDisplacementRT, 256, Scratch)
+					|| !SwashDemoHelpers::ReadField(SwashActor->FFTNormalRT, 256, Scratch)) { return 4; }
 				float MaxDepth = 0.0f, MaxFoam = 0.0f, MaxWet = 0.0f, MaxRoller = 0.0f, MaxCarrier = 0.0f;
 				for (const FLinearColor& C : SurfVals) { MaxDepth = FMath::Max(MaxDepth, C.G); }
 				for (const FLinearColor& C : FoamVals) { MaxFoam = FMath::Max(MaxFoam, C.R); }
@@ -1727,6 +2010,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 				}
 				UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: SimCheck MaxDepth=%.3fm MaxFoam=%.3f MaxWet=%.3f MaxRoller=%.3f MaxRollerSpeed=%.2fm/s (SurfSamples=%d)"),
 					MaxDepth, MaxFoam, MaxWet, MaxRoller, MaxCarrier, SurfVals.Num());
+				if (MaxDepth <= 0 || MaxFoam <= 0 || MaxWet <= 0) { return 4; }
 				const bool bRollerBand = RollerVals.Num() == FoamVals.Num();
 
 				// Foam profile across the shore: 16 bands along sim u (world +X, i.e. offshore -> beach).
@@ -1766,7 +2050,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			World->SendAllEndOfFrameUpdates();
 
 			// Shot 1: Shoreline Overview Panorama
-			SwashDemoHelpers::CaptureViewToPNG(
+			bCaptured &= SwashDemoHelpers::CaptureViewToPNG(
 				World,
 				FVector(1950.0, -2500.0, 720.0),
 				FRotator(-14.0f, 134.0f, 0.0f),
@@ -1778,7 +2062,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			FlushRenderingCommands();
 
 			// Shot 2: Breaking Bore & Swash Between Granite Boulders
-			SwashDemoHelpers::CaptureViewToPNG(
+			bCaptured &= SwashDemoHelpers::CaptureViewToPNG(
 				World,
 				FVector(750.0, -320.0, 280.0),
 				FRotator(-13.0f, 152.0f, 0.0f),
@@ -1790,7 +2074,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			FlushRenderingCommands();
 
 			// Shot 3: Glistening Wet Sand & Stranded Swash Marks
-			SwashDemoHelpers::CaptureViewToPNG(
+			bCaptured &= SwashDemoHelpers::CaptureViewToPNG(
 				World,
 				FVector(1150.0, -50.0, 220.0),
 				FRotator(-15.0f, 176.0f, 0.0f),
@@ -1811,7 +2095,7 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 			}
 			FlushRenderingCommands();
 
-			SwashDemoHelpers::CaptureViewToPNG(
+			bCaptured &= SwashDemoHelpers::CaptureViewToPNG(
 				World,
 				FVector(1250.0, -480.0, 340.0),
 				FRotator(-22.0f, 148.0f, 0.0f),
@@ -1819,21 +2103,20 @@ int32 USwashDemoBuilderCommandlet::Main(const FString& Params)
 				OutputDir / TEXT("04_interactive_sand_channel.png"));
 
 			// Shot 5: Offshore FFT Wind Waves + Cnoidal Swell Horizon Seam
-			SwashDemoHelpers::CaptureViewToPNG(
+			bCaptured &= SwashDemoHelpers::CaptureViewToPNG(
 				World,
 				FVector(600.0, 0.0, 520.0),
 				FRotator(-11.0f, 180.0f, 0.0f),
 				68.0f,
 				OutputDir / TEXT("05_offshore_fft_seam.png"));
 
+			if (!bCaptured)
+			{
+				UE_LOG(LogTemp, Error, TEXT("SwashDemoBuilder: incomplete screenshot capture"));
+				return 5;
+			}
 			UE_LOG(LogTemp, Display, TEXT("SwashDemoBuilder: Captured 5 screenshots to %s"), *OutputDir);
 		}
-	}
-
-	if (World)
-	{
-		World->CleanupWorld();
-		World->RemoveFromRoot();
 	}
 
 	return 0;

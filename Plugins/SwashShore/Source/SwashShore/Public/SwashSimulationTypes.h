@@ -3,6 +3,9 @@
 #include "CoreMinimal.h"
 #include "SwashSimulationTypes.generated.h"
 
+inline constexpr int32 SwashSprayLaunchCapacity = 6144;
+inline constexpr int32 SwashSwellCount = 12;
+
 USTRUCT(BlueprintType)
 struct SWASHSHORE_API FSwashSwellSettings
 {

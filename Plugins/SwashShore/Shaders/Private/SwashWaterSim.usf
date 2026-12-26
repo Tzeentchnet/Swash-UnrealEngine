@@ -60,7 +60,7 @@ void CS_WaterPrepare(uint3 Gid : SV_DispatchThreadID)
 
 	float terrain = TerrainHeightTex.SampleLevel(LinearClampSampler, uv, 0.0f);
 	float4 sandState = SandStateTex.SampleLevel(LinearClampSampler, uv, 0.0f);
-	float sand = terrain + sandState.w;
+	float sand = terrain + (ResetFlag != 0u ? 0.0f : sandState.w);
 	float solidTop = SolidHeightTex.SampleLevel(LinearClampSampler, uv, 0.0f);
 
 	bool bOnStone = solidTop > sand + 0.01f;

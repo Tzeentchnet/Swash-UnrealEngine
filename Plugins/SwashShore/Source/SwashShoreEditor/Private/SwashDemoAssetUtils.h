@@ -10,25 +10,19 @@
 /** Asset helpers shared by the demo builder commandlet and the spray asset builder. */
 namespace SwashDemoHelpers
 {
-	/** A fresh asset of type T at PackagePath/AssetName; an older file or object of that name is thrown away. */
+	// One commandlet invocation builds a fresh set in memory. Publish only after validation.
+	inline FString AssetRoot;
+	inline TArray<UObject*> StagedAssets;
+
 	template <typename T>
-	inline T* CreateOrReplaceAsset(const FString& PackagePath, const FString& AssetName)
+	inline T* CreateDemoAsset(const FString& AssetName)
 	{
-		FString FullPackageName = PackagePath / AssetName;
-		FString PackageFileName = FPackageName::LongPackageNameToFilename(FullPackageName, FPackageName::GetAssetPackageExtension());
-		if (FPaths::FileExists(PackageFileName))
-		{
-			IFileManager::Get().Delete(*PackageFileName, false, true);
-		}
-		UPackage* Package = CreatePackage(*FullPackageName);
-
-		if (UObject* Existing = StaticFindObject(nullptr, Package, *AssetName))
-		{
-			Existing->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
-		}
-
+		check(!AssetRoot.IsEmpty());
+		const FString PackageName = AssetRoot / AssetName;
+		UPackage* Package = CreatePackage(*PackageName);
 		T* Asset = NewObject<T>(Package, *AssetName, RF_Public | RF_Standalone | RF_MarkAsRootSet);
 		FAssetRegistryModule::AssetCreated(Asset);
+		StagedAssets.Add(Asset);
 		Package->MarkPackageDirty();
 		return Asset;
 	}
@@ -42,6 +36,11 @@ namespace SwashDemoHelpers
 		UPackage* Package = Asset->GetOutermost();
 		Package->MarkPackageDirty();
 		FString PackageFileName = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
+		if (FPackageName::DoesPackageExist(Package->GetName()) || FPaths::FileExists(PackageFileName))
+		{
+			UE_LOG(LogTemp, Error, TEXT("Refusing to overwrite %s"), *PackageFileName);
+			return false;
+		}
 		IFileManager::Get().MakeDirectory(*FPaths::GetPath(PackageFileName), true);
 		FSavePackageArgs SaveArgs;
 		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;

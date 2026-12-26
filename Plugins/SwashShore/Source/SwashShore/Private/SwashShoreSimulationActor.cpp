@@ -1,8 +1,14 @@
 #include "SwashShoreSimulationActor.h"
 #include "SwashFoamTextures.h"
+#include "SwashShorePreset.h"
+#if WITH_EDITOR
+#include "WaterZoneActor.h"
+#include "WaterMeshComponent.h"
+#endif
 #include "SwashSimulationRenderer.h"
 #include "SwashWaterWaves.h"
 
+#include "Algo/AnyOf.h"
 #include "Components/DirectionalLightComponent.h"
 #include "Engine/DirectionalLight.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -10,6 +16,9 @@
 #include "EngineUtils.h"
 #include "Kismet/KismetMaterialLibrary.h"
 #include "LandscapeProxy.h"
+#include "LandscapeSubsystem.h"
+#include "GlobalShader.h"
+#include "Misc/App.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "NiagaraComponent.h"
@@ -37,15 +46,86 @@ void ASwashShoreSimulationActor::BeginPlay()
 {
 	Super::BeginPlay();
 
-	if (!GPUResources.IsValid())
+	ResetSimulation();
+}
+
+bool ASwashShoreSimulationActor::CanSimulate()
+{
+	return FApp::CanEverRender() && !GUsingNullRHI && GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5
+		&& GMaxRHIShaderPlatform < SP_NumPlatforms && GGlobalShaderMap[GMaxRHIShaderPlatform] != nullptr;
+}
+
+bool ASwashShoreSimulationActor::CanDriveDomain()
+{
+	if (!GetWorld() || !CanSimulate())
 	{
-		GPUResources = MakeShared<FSwashSimulationGPUResources, ESPMode::ThreadSafe>();
+		return false;
 	}
-	AutoDiscoverSceneActors();
-	EnsureRenderTargets();
-	CaptureTerrainAndSolids();
-	SyncOceanWaves();
-	bPendingReset = true;
+	// Only game-thread callers register. Prefer a game world to an editor preview sharing saved targets.
+	static TArray<TWeakObjectPtr<ASwashShoreSimulationActor>> Active;
+	Active.RemoveAll([](const auto& Entry)
+	{
+		return !Entry.IsValid() || !Entry->GetWorld() || Entry->IsActorBeingDestroyed();
+	});
+	bool bConflict = false;
+	const UTextureRenderTarget2D* Targets[] = { SurfaceRT, FoamRT, DriftRT, SandStateRT, FFTDisplacementRT, FFTNormalRT, RollerRT };
+	for (const auto& Entry : Active)
+	{
+		const ASwashShoreSimulationActor* Other = Entry.Get();
+		if (Other == this) { continue; }
+		const bool bSameWorld = Other->GetWorld() == GetWorld();
+		const bool bShared = Algo::AnyOf(Targets, [Other](const UTextureRenderTarget2D* RT)
+		{
+			return RT && (RT == Other->SurfaceRT || RT == Other->FoamRT || RT == Other->DriftRT
+				|| RT == Other->SandStateRT || RT == Other->FFTDisplacementRT || RT == Other->FFTNormalRT || RT == Other->RollerRT);
+		});
+		if ((bSameWorld || bShared) && (!GetWorld()->IsGameWorld() || Other->GetWorld()->IsGameWorld()))
+		{
+			bConflict = true;
+			break;
+		}
+	}
+	if (!bConflict) { Active.AddUnique(this); }
+	else { Active.Remove(this); }
+	if (bConflict && !bReportedConflict)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("SwashShore: %s paused. Only one domain per world and per render target set is supported."), *GetPathName());
+	}
+	bReportedConflict = bConflict;
+	return !bConflict;
+}
+
+void ASwashShoreSimulationActor::ValidateSettings()
+{
+	GridResolution = FMath::Clamp(GridResolution, 128, 1024);
+	auto Limit = [](float& Value, float Min, float Max)
+	{
+		Value = FMath::IsFinite(Value) ? FMath::Clamp(Value, Min, Max) : Min;
+	};
+	Limit(SimExtentMeters, 16, 256);
+	if (!FMath::IsFinite(SeaLevelZ)) { SeaLevelZ = 0; }
+	Limit(SwellSettings.SignificantHeightMeters, 0, 2.5f);
+	Limit(SwellSettings.PeriodSeconds, 3, 18);
+	Limit(SwellSettings.DirectionDegrees, -60, 60);
+	Limit(SwellSettings.Spreading, 2, 100);
+	Limit(SwellSettings.Peakedness, 1, 12);
+	Limit(SwellSettings.Regularity, 0.1f, 1);
+	Limit(SwellSettings.CrossingDegrees, 0, 75);
+	Limit(SwellSettings.YoungPeakRatio, 1, 1.5f);
+	Limit(SwellSettings.ShelfDepthMeters, 0.5f, 15);
+	Limit(SwellGain, 0, 100);
+	Limit(WindSettings.WindSpeed, 0.5f, 25);
+	if (!FMath::IsFinite(WindSettings.WindDirectionDegrees)) { WindSettings.WindDirectionDegrees = 0; }
+	Limit(WindSettings.FetchMeters, 300, 200000);
+	Limit(WindSettings.PatchSizeMeters, 8, 256);
+	Limit(WindSettings.ChoppyScale, 0, 2.5f);
+	Limit(ManningRoughness, 0.005f, 0.08f);
+	Limit(CalmViscosity, 0, 0.05f);
+	Limit(RimMeters, 2, 16);
+	Limit(SeepGain, 0, 3);
+	Limit(FoamGain, 0, 3);
+	Limit(FoamLife, 1, 15);
+	Limit(SprayGain, 0, 4);
 }
 
 void ASwashShoreSimulationActor::EnsureSprayComponent()
@@ -96,7 +176,9 @@ FSwashSprayStats ASwashShoreSimulationActor::GetSprayStats() const
 	FSwashSprayStats Stats;
 	if (GPUResources.IsValid())
 	{
-		Stats.LastLaunches = int32(GPUResources->SprayLastLaunches.load());
+		Stats.LastAttempts = int32(GPUResources->SprayLastAttempts.load());
+		Stats.LastLaunches = FMath::Min(Stats.LastAttempts, SwashSprayLaunchCapacity);
+		Stats.LastDropped = Stats.LastAttempts - Stats.LastLaunches;
 		Stats.PeakLaunches = int32(GPUResources->SprayPeakLaunches.load());
 		const uint32 Samples = GPUResources->SpraySamples.load();
 		Stats.Samples = int32(Samples);
@@ -120,6 +202,8 @@ FSwashSprayStats ASwashShoreSimulationActor::GetSprayStats() const
 
 void ASwashShoreSimulationActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	if (BoundOcean) { RestoreOceanWaves(); }
+	ReleaseWaveDriver();
 	if (SprayComponent)
 	{
 		SprayComponent->DestroyComponent();
@@ -134,39 +218,29 @@ void ASwashShoreSimulationActor::EndPlay(const EEndPlayReason::Type EndPlayReaso
 				ResCopy->ReleaseAll();
 			});
 	}
+	GPUResources.Reset();
+	bPendingTerrainUpload = true;
+	bPendingFFTReinit = true;
 	Super::EndPlay(EndPlayReason);
 }
 
 void ASwashShoreSimulationActor::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	StepSimulation(DeltaSeconds);
+	if (BoundOcean && BoundOcean != TargetOcean) { RestoreOceanWaves(); }
+	if (DrivenWaves.IsValid() && (!IsValid(TargetOcean) || TargetOcean->GetWaterWaves() != DrivenWaves.Get()))
+	{
+		ReleaseWaveDriver();
+	}
+	if (!bPaused) { StepSimulation(DeltaSeconds); }
 }
 
-void ASwashShoreSimulationActor::AutoDiscoverSceneActors()
+void ASwashShoreSimulationActor::DiscoverSun()
 {
 	UWorld* World = GetWorld();
 	if (!World)
 	{
 		return;
-	}
-
-	if (!TargetLandscape)
-	{
-		for (TActorIterator<ALandscapeProxy> It(World); It; ++It)
-		{
-			TargetLandscape = *It;
-			break;
-		}
-	}
-
-	if (!TargetOcean)
-	{
-		for (TActorIterator<AWaterBodyOcean> It(World); It; ++It)
-		{
-			TargetOcean = *It;
-			break;
-		}
 	}
 
 	if (!TargetSun)
@@ -213,7 +287,14 @@ static UTextureRenderTarget2D* EnsureRT(
 
 void ASwashShoreSimulationActor::EnsureRenderTargets()
 {
-	const int32 GridSize = FMath::Clamp(GridResolution, 64, 1024);
+	if (!CanDriveDomain()) { return; }
+	ValidateSettings();
+	PrepareRenderTargets();
+}
+
+void ASwashShoreSimulationActor::PrepareRenderTargets()
+{
+	const int32 GridSize = GridResolution;
 	EnsureRT(this, SurfaceRT, TEXT("RT_SwashSurface"), GridSize, RTF_RGBA32f, TA_Clamp);
 	EnsureRT(this, FoamRT, TEXT("RT_SwashFoam"), GridSize, RTF_RGBA16f, TA_Clamp);
 	EnsureRT(this, DriftRT, TEXT("RT_SwashDrift"), GridSize, RTF_RGBA32f, TA_Clamp);
@@ -228,12 +309,42 @@ void ASwashShoreSimulationActor::ResetSimulation()
 	bPendingReset = true;
 	SimulatedTime = 0.0f;
 	DriftClock = 0.0f;
+	PrevDriftHalf = 0;
+}
+
+bool ASwashShoreSimulationActor::DomainChanged() const
+{
+	return CachedTerrainMeters.Num() != GridResolution * GridResolution || CapturedOrigin != GetActorLocation()
+		|| CapturedExtent != SimExtentMeters || CapturedSeaLevel != SeaLevelZ
+		|| CapturedLandscape.IsStale() || CapturedLandscape.Get() != TargetLandscape;
+}
+
+uint32 ASwashShoreSimulationActor::GetSolidSignature() const
+{
+	uint32 Hash = 0;
+	for (TActorIterator<AActor> It(GetWorld()); It; ++It)
+	{
+		if (It->ActorHasTag(TEXT("SwashSolid")))
+		{
+			const FBox Bounds = It->GetComponentsBoundingBox(true);
+			Hash ^= HashCombine(GetTypeHash(It->GetUniqueID()), HashCombine(GetTypeHash(It->GetActorRotation().Euler()),
+				HashCombine(GetTypeHash(Bounds.Min), GetTypeHash(Bounds.Max))));
+		}
+	}
+	return Hash;
 }
 
 void ASwashShoreSimulationActor::CaptureTerrainAndSolids()
 {
-	AutoDiscoverSceneActors();
-	const int32 GridSize = FMath::Clamp(GridResolution, 64, 1024);
+	ValidateSettings();
+	const int32 GridSize = GridResolution;
+	TerrainFallbackCells = 0;
+	CapturedOrigin = GetActorLocation();
+	CapturedExtent = SimExtentMeters;
+	CapturedSeaLevel = SeaLevelZ;
+	CapturedLandscape = TargetLandscape;
+	bTerrainStale = false;
+	ResetSimulation();
 	CachedTerrainMeters.SetNumUninitialized(GridSize * GridSize);
 	CachedSolidsMeters.Init(-1000.0f, GridSize * GridSize);
 
@@ -242,6 +353,22 @@ void ASwashShoreSimulationActor::CaptureTerrainAndSolids()
 	const float DxCm = ExtentCm / float(GridSize);
 
 	UWorld* World = GetWorld();
+
+#if WITH_EDITOR
+	if (World && !World->IsGameWorld())
+	{
+		CapturedSolids = GetSolidSignature();
+		if (ULandscapeSubsystem* Landscapes = World->GetSubsystem<ULandscapeSubsystem>())
+		{
+			auto& Changes = Landscapes->OnLandscapeProxyComponentDataChanged();
+			Changes.RemoveAll(this);
+			Changes.AddWeakLambda(this, [this](ALandscapeProxy* Proxy, const FLandscapeProxyComponentDataChangedParams&)
+			{
+				if (Proxy == TargetLandscape) { bTerrainStale = true; }
+			});
+		}
+	}
+#endif
 
 	// Gather coastal boulders/obstacles tagged "SwashSolid"
 	TArray<AActor*> SolidActors;
@@ -272,16 +399,18 @@ void ASwashShoreSimulationActor::CaptureTerrainAndSolids()
 			const float WorldX = OriginCm.X + (float(i) + 0.5f - 0.5f * float(GridSize)) * DxCm;
 			float TerrainM = SeaMeters - 2.0f;
 
-			if (TargetLandscape)
+			if (IsValid(TargetLandscape))
 			{
 				TOptional<float> H = TargetLandscape->GetHeightAtLocation(FVector(WorldX, WorldY, OriginCm.Z));
 				if (H.IsSet())
 				{
 					TerrainM = H.GetValue() * 0.01f;
 				}
+				else { ++TerrainFallbackCells; }
 			}
 			else
 			{
+				++TerrainFallbackCells;
 				// Fallback analytical gentle beach if no landscape is present yet
 				float LocalXM = (WorldX - OriginCm.X) * 0.01f;
 				TerrainM = SeaMeters + LocalXM * 0.08f;
@@ -325,7 +454,7 @@ void ASwashShoreSimulationActor::CaptureTerrainAndSolids()
 		}
 	}
 
-	int32 SolidCells = 0;
+	SolidCells = 0;
 	float SolidTop = -1000.0f;
 	for (const float Top : CachedSolidsMeters)
 	{
@@ -334,28 +463,142 @@ void ASwashShoreSimulationActor::CaptureTerrainAndSolids()
 	}
 	UE_LOG(LogTemp, Display, TEXT("SwashShore: captured terrain and %d solid actors (%d cells, highest top %.2f m)"), SolidActors.Num(), SolidCells, SolidTop);
 
+	if (TerrainFallbackCells || (SolidActors.Num() && !SolidCells))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("SwashShore: %d fallback terrain samples, %d occupied solid cells. Check scene bindings and collision."), TerrainFallbackCells, SolidCells);
+	}
 	bPendingTerrainUpload = true;
+}
+
+void ASwashShoreSimulationActor::ReleaseWaveDriver()
+{
+	if (DrivenWaves.IsValid() && DrivenWaves->Driver.Get() == CachedWaveAsset)
+	{
+		DrivenWaves->Driver.Reset();
+	}
+	DrivenWaves.Reset();
+}
+
+void ASwashShoreSimulationActor::Destroyed()
+{
+	if (BoundOcean) { RestoreOceanWaves(); }
+	ReleaseWaveDriver();
+	Super::Destroyed();
+}
+
+void ASwashShoreSimulationActor::RestoreOceanWaves()
+{
+	ReleaseWaveDriver();
+	Modify();
+	if (IsValid(BoundOcean) && InstalledWaves && BoundOcean->GetWaterWaves() == InstalledWaves)
+	{
+		BoundOcean->Modify();
+		BoundOcean->SetWaterWaves(PreviousWaves);
+	}
+	BoundOcean = nullptr;
+	PreviousWaves = nullptr;
+	InstalledWaves = nullptr;
+}
+
+void ASwashShoreSimulationActor::ApplyPreset()
+{
+	if (!Preset) { return; }
+	Modify();
+	SwellSettings = Preset->Swell;
+	SwellGain = Preset->SwellGain;
+	WindSettings = Preset->Wind;
+	bSpray = Preset->bSpray;
+	SprayGain = Preset->SprayGain;
+	ValidateSettings();
+}
+
+#if WITH_EDITOR
+void ASwashShoreSimulationActor::ApplyCoastMaterialsAndTargets()
+{
+	auto* Ocean = IsValid(TargetOcean) ? TargetOcean->GetWaterBodyComponent() : nullptr;
+	AWaterZone* Zone = Ocean ? Ocean->GetWaterZone() : nullptr;
+	if (!Zone || !Zone->GetWaterMeshComponent() || !IsValid(TargetLandscape) || Zone->GetWorld() != GetWorld()
+		|| TargetLandscape->GetWorld() != GetWorld() || !CanDriveDomain())
+	{
+		UE_LOG(LogTemp, Warning, TEXT("SwashShore: assign an ocean with a Water Zone and a Landscape first."));
+		return;
+	}
+	// Resolve the entire set before making any changes to the level.
+	const FString Root = TEXT("/SwashShore/Generated/Coast");
+	auto Load = [&Root]<typename T>(TObjectPtr<T>& Out, const TCHAR* Name)
+	{
+		const FString Path = (Root / Name) + TEXT(".") + Name;
+		Out = LoadObject<T>(nullptr, *Path);
+		return Out != nullptr;
+	};
+	TObjectPtr<UMaterialInterface> OceanMat, BeachMat;
+	TObjectPtr<UMaterialParameterCollection> Collection;
+	TObjectPtr<UNiagaraSystem> Spray;
+	TObjectPtr<UTextureRenderTarget2D> Surface, Foam, Drift, Sand, Disp, Normal, Roller;
+	if (!Load(OceanMat, TEXT("M_SwashOcean")) || !Load(BeachMat, TEXT("M_SwashBeachLandscape"))
+		|| !Load(Collection, TEXT("MPC_SwashShore")) || !Collection->GetParameterId(TEXT("SwashSpectrum")).IsValid()
+		|| !Load(Spray, TEXT("NS_SwashSpray")) || !Load(Surface, TEXT("RT_SwashSurface")) || !Load(Foam, TEXT("RT_SwashFoam"))
+		|| !Load(Drift, TEXT("RT_SwashDrift")) || !Load(Sand, TEXT("RT_SwashSandState")) || !Load(Disp, TEXT("RT_SwashFFTDisp"))
+		|| !Load(Normal, TEXT("RT_SwashFFTNormal")) || !Load(Roller, TEXT("RT_SwashRoller")))
+	{
+		UE_LOG(LogTemp, Error, TEXT("SwashShore: incomplete Coast assets. Scene bindings unchanged."));
+		return;
+	}
+	Modify();
+	TargetMPC = Collection;
+	SpraySystem = Spray;
+	SurfaceRT = Surface;
+	FoamRT = Foam;
+	DriftRT = Drift;
+	SandStateRT = Sand;
+	FFTDisplacementRT = Disp;
+	FFTNormalRT = Normal;
+	RollerRT = Roller;
+	Ocean->Modify();
+	Ocean->SetWaterMaterial(OceanMat);
+	Zone->GetWaterMeshComponent()->Modify();
+	Zone->GetWaterMeshComponent()->FarDistanceMaterial = OceanMat;
+	Zone->MarkForRebuild(EWaterZoneRebuildFlags::All);
+	TargetLandscape->Modify();
+	TargetLandscape->LandscapeMaterial = BeachMat;
+	FPropertyChangedEvent Event(ALandscapeProxy::StaticClass()->FindPropertyByName(
+		GET_MEMBER_NAME_CHECKED(ALandscapeProxy, LandscapeMaterial)));
+	TargetLandscape->PostEditChangeProperty(Event);
+	bTerrainStale = true;
+}
+#endif
+
+void ASwashShoreSimulationActor::BindOceanWaves()
+{
+	if (!IsValid(TargetOcean) || TargetOcean->GetWorld() != GetWorld() || !CanDriveDomain()) { return; }
+	RestoreOceanWaves();
+	BoundOcean = TargetOcean;
+	BoundOcean->Modify();
+	PreviousWaves = BoundOcean->GetWaterWaves();
+	InstalledWaves = NewObject<USwashWaterWaves>(BoundOcean, NAME_None, RF_Transactional);
+	ValidateSettings();
+	InstalledWaves->SwellSettings = SwellSettings;
+	InstalledWaves->SwellGain = SwellGain;
+	BoundOcean->SetWaterWaves(InstalledWaves);
+	SyncOceanWaves();
 }
 
 void ASwashShoreSimulationActor::SyncOceanWaves()
 {
-	if (!TargetOcean)
-	{
-		return;
-	}
+	if (BoundOcean && BoundOcean != TargetOcean) { RestoreOceanWaves(); }
 	if (!CachedWaveAsset)
 	{
-		CachedWaveAsset = Cast<USwashWaterWaves>(TargetOcean->GetWaterWaves());
-		if (!CachedWaveAsset)
-		{
-			CachedWaveAsset = NewObject<USwashWaterWaves>(this, TEXT("SwashOceanWaves"));
-			TargetOcean->SetWaterWaves(CachedWaveAsset);
-		}
+		CachedWaveAsset = NewObject<USwashWaterWaves>(this, NAME_None, RF_Transient);
 	}
-	if (CachedWaveAsset)
+	CachedWaveAsset->SwellSettings = SwellSettings;
+	CachedWaveAsset->SwellGain = SwellGain;
+	CachedWaveAsset->SimulationTime = SimulatedTime;
+	USwashWaterWaves* Source = IsValid(TargetOcean) ? Cast<USwashWaterWaves>(TargetOcean->GetWaterWaves()) : nullptr;
+	if (DrivenWaves.Get() != Source) { ReleaseWaveDriver(); }
+	if (Source && Source->GetOuter() == TargetOcean && TargetOcean->GetWorld() == GetWorld())
 	{
-		CachedWaveAsset->SwellSettings = SwellSettings;
-		CachedWaveAsset->SwellGain = SwellGain;
+		DrivenWaves = Source;
+		Source->Driver = CachedWaveAsset;
 	}
 }
 
@@ -405,12 +648,13 @@ void ASwashShoreSimulationActor::PushMaterialParameters()
 
 	if (World && TargetMPC)
 	{
+		UpdateSpectrumParameters();
 		UKismetMaterialLibrary::SetVectorParameterValue(
 			World, TargetMPC, TEXT("SimOriginAndExtent"),
 			FLinearColor(OriginCm.X, OriginCm.Y, ExtentCm, float(GridResolution)));
 		UKismetMaterialLibrary::SetVectorParameterValue(
 			World, TargetMPC, TEXT("SeaLevelAndTime"),
-			FLinearColor(SeaLevelZ, SimulatedTime, SwellSettings.SignificantHeightMeters * 100.0f, SwellSettings.PeriodSeconds));
+			FLinearColor(SeaLevelZ, SimulatedTime, SwellSettings.SignificantHeightMeters * SwellGain * 100.0f, SwellSettings.PeriodSeconds));
 		UKismetMaterialLibrary::SetVectorParameterValue(
 			World, TargetMPC, TEXT("DriftAndFoamParams"),
 			FLinearColor(DriftMix, RimMeters * 100.0f, WindSettings.PatchSizeMeters * 100.0f, FoamGain));
@@ -450,7 +694,7 @@ void ASwashShoreSimulationActor::PushMaterialParameters()
 		if (RollerRT) { MID->SetTextureParameterValue(TEXT("SwashRollerTex"), RollerRT); }
 	};
 
-	if (TargetOcean && TargetOcean->GetWaterBodyComponent())
+	if (IsValid(TargetOcean) && TargetOcean->GetWorld() == World && TargetOcean->GetWaterBodyComponent())
 	{
 		BindToMID(TargetOcean->GetWaterBodyComponent()->GetWaterMaterialInstance());
 	}
@@ -460,21 +704,47 @@ void ASwashShoreSimulationActor::PushMaterialParameters()
 	}
 }
 
+void ASwashShoreSimulationActor::UpdateSpectrumParameters()
+{
+	// Legacy demo collections only expose significant height and period.
+	if (!CachedWaveAsset || !TargetMPC->GetParameterId(TEXT("SwashSpectrum")).IsValid()) { return; }
+	UKismetMaterialLibrary::SetVectorParameterValue(GetWorld(), TargetMPC, TEXT("SwashSpectrum"),
+		FLinearColor(SwellSettings.ShelfDepthMeters, SwellGain, 0, 0));
+	int32 Index = 0;
+	for (const auto& Component : CachedWaveAsset->GetSwellComponents())
+	{
+		const FVector4f& W = Component.Wave;
+		const FName Name(*FString::Printf(TEXT("SwashWave%d"), Index++));
+		UKismetMaterialLibrary::SetVectorParameterValue(GetWorld(), TargetMPC, Name,
+			FLinearColor(W.X, W.Y, Component.Amp.X, W.W - float(FMath::Fmod(W.Z * SimulatedTime, UE_TWO_PI))));
+	}
+}
+
 void ASwashShoreSimulationActor::StepSimulation(float DeltaSeconds)
 {
+	if (!FMath::IsFinite(DeltaSeconds) || DeltaSeconds <= 0 || !CanDriveDomain()) { return; }
+	ValidateSettings();
 	if (!GPUResources.IsValid())
 	{
 		GPUResources = MakeShared<FSwashSimulationGPUResources, ESPMode::ThreadSafe>();
 	}
-	AutoDiscoverSceneActors();
-	EnsureRenderTargets();
-
-	if (CachedTerrainMeters.Num() != GridResolution * GridResolution)
+	DiscoverSun();
+	PrepareRenderTargets();
+	if (DomainChanged()) { CaptureTerrainAndSolids(); }
+#if WITH_EDITOR
+	if (!GetWorld()->IsGameWorld() && FPlatformTime::Seconds() >= NextSceneCheck)
 	{
-		CaptureTerrainAndSolids();
+		NextSceneCheck = FPlatformTime::Seconds() + 0.5;
+		bTerrainStale |= CapturedSolids != GetSolidSignature();
 	}
+#endif
+	bPendingFFTReinit |= LastWind.WindSpeed != WindSettings.WindSpeed
+		|| LastWind.FetchMeters != WindSettings.FetchMeters || LastWind.PatchSizeMeters != WindSettings.PatchSizeMeters
+		|| LastWind.WindDirectionDegrees != WindSettings.WindDirectionDegrees || LastShelfDepth != SwellSettings.ShelfDepthMeters;
+	LastWind = WindSettings;
+	LastShelfDepth = SwellSettings.ShelfDepthMeters;
 
-	const float FrameDt = FMath::Clamp(DeltaSeconds, 1.0f / 240.0f, 1.0f / 24.0f);
+	const float FrameDt = FMath::Min(DeltaSeconds, 1.0f / 24.0f);
 	const float Dx = SimExtentMeters / float(FMath::Max(GridResolution, 64));
 	const float MaxDepth = FMath::Max(SwellSettings.ShelfDepthMeters + 2.0f, 4.5f);
 	const float WaveSpeed = FMath::Sqrt(9.81f * MaxDepth);
@@ -490,10 +760,8 @@ void ASwashShoreSimulationActor::StepSimulation(float DeltaSeconds)
 		PrevDriftHalf = HalfIndex;
 	}
 
-	if (!CachedWaveAsset)
-	{
-		SyncOceanWaves();
-	}
+	SimulatedTime += FrameDt;
+	SyncOceanWaves();
 
 	FSwashSimulationFrameInput FrameInput;
 	FrameInput.GridSize = GridResolution;
@@ -526,22 +794,22 @@ void ASwashShoreSimulationActor::StepSimulation(float DeltaSeconds)
 		FrameInput.SprayWindMeters = FVector2f(FMath::Cos(WindRad), FMath::Sin(WindRad)) * WindSettings.WindSpeed;
 	}
 
-	if (CachedWaveAsset)
+	FrameInput.SwellComponents = CachedWaveAsset->GetSwellComponents();
+	for (auto& Component : FrameInput.SwellComponents)
 	{
-		CachedWaveAsset->BuildSwellComponents(FrameInput.SwellComponents);
-	}
-	else
-	{
-		USwashWaterWaves* TempWaves = NewObject<USwashWaterWaves>(GetTransientPackage());
-		TempWaves->SwellSettings = SwellSettings;
-		TempWaves->SwellGain = SwellGain;
-		TempWaves->BuildSwellComponents(FrameInput.SwellComponents);
+		Component.Wave.W -= float(FMath::Fmod(Component.Wave.Z * SimulatedTime, UE_TWO_PI));
 	}
 
-	FrameInput.Impulses = MoveTemp(PendingImpulses);
-	PendingImpulses.Reset();
-	FrameInput.SandOps = MoveTemp(PendingSandOps);
-	PendingSandOps.Reset();
+	// Reset initializes the fields. Preserve all commands until a normal frame can consume them.
+	if (!bPendingReset)
+	{
+		const int32 NumImpulses = FMath::Min(PendingImpulses.Num(), SWASH_SHADER_MAX_IMPULSES);
+		const int32 NumSand = FMath::Min(PendingSandOps.Num(), SWASH_SHADER_MAX_SAND_OPS);
+		FrameInput.Impulses.Append(PendingImpulses.GetData(), NumImpulses);
+		FrameInput.SandOps.Append(PendingSandOps.GetData(), NumSand);
+		PendingImpulses.RemoveAt(0, NumImpulses, EAllowShrinking::No);
+		PendingSandOps.RemoveAt(0, NumSand, EAllowShrinking::No);
+	}
 
 	if (bPendingTerrainUpload)
 	{
@@ -563,7 +831,6 @@ void ASwashShoreSimulationActor::StepSimulation(float DeltaSeconds)
 
 	bPendingReset = false;
 	bPendingFFTReinit = false;
-	SimulatedTime += FrameDt;
 
 	PushMaterialParameters();
 }
@@ -572,22 +839,8 @@ void ASwashShoreSimulationActor::StepSimulation(float DeltaSeconds)
 void ASwashShoreSimulationActor::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
 	Super::PostEditChangeProperty(PropertyChangedEvent);
-	const FName PropName = PropertyChangedEvent.GetPropertyName();
-	if (PropName == GET_MEMBER_NAME_CHECKED(ASwashShoreSimulationActor, WindSettings))
-	{
-		bPendingFFTReinit = true;
-	}
-	if (PropName == GET_MEMBER_NAME_CHECKED(ASwashShoreSimulationActor, GridResolution) ||
-		PropName == GET_MEMBER_NAME_CHECKED(ASwashShoreSimulationActor, SimExtentMeters))
-	{
-		EnsureRenderTargets();
-		CaptureTerrainAndSolids();
-		bPendingReset = true;
-	}
-	if (PropName == GET_MEMBER_NAME_CHECKED(ASwashShoreSimulationActor, SwellSettings) ||
-		PropName == GET_MEMBER_NAME_CHECKED(ASwashShoreSimulationActor, SwellGain))
-	{
-		SyncOceanWaves();
-	}
+	if (BoundOcean && BoundOcean != TargetOcean) { RestoreOceanWaves(); }
+	ValidateSettings();
+	bTerrainStale |= DomainChanged();
 }
 #endif

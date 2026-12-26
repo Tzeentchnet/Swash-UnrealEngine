@@ -4,7 +4,7 @@
 namespace SwashSwellMath
 {
 	static constexpr float Gravity = 9.81f;
-	static constexpr int32 SwellCount = 12;
+	static constexpr int32 SwellCount = SwashSwellCount;
 	static constexpr int32 SwellHarmonics = 6;
 	static constexpr float SwellPeakQ = 0.15f;
 	static constexpr float MaxAngleLimitRad = PI * 0.25f;
@@ -171,7 +171,13 @@ void USwashWaterWaves::EnsureCacheValid() const
 	}
 }
 
-float USwashWaterWaves::EvaluateCnoidalHeightAt(const FVector2D& WorldMeters, float TimeSeconds) const
+const TArray<FSwashSwellComponent>& USwashWaterWaves::GetSwellComponents() const
+{
+	EnsureCacheValid();
+	return CachedComponents;
+}
+
+float USwashWaterWaves::EvaluateCnoidalHeightAt(const FVector2D& WorldMeters, double TimeSeconds) const
 {
 	EnsureCacheValid();
 	if (SwellGain <= 1e-5f || CachedComponents.Num() == 0)
@@ -180,13 +186,13 @@ float USwashWaterWaves::EvaluateCnoidalHeightAt(const FVector2D& WorldMeters, fl
 	}
 
 	const FVector4f& W0 = CachedComponents[0].Wave;
-	float Phase0 = W0.X * float(WorldMeters.X) + W0.Y * float(WorldMeters.Y) - W0.Z * TimeSeconds + W0.W;
+	float Phase0 = W0.X * float(WorldMeters.X) + W0.Y * float(WorldMeters.Y) + W0.W - float(FMath::Fmod(W0.Z * TimeSeconds, UE_TWO_PI));
 
 	float SumC = 0.0f;
 	float SumS = 0.0f;
 	for (const FSwashSwellComponent& Comp : CachedComponents)
 	{
-		float Phase = Comp.Wave.X * float(WorldMeters.X) + Comp.Wave.Y * float(WorldMeters.Y) - Comp.Wave.Z * TimeSeconds + Comp.Wave.W;
+		float Phase = Comp.Wave.X * float(WorldMeters.X) + Comp.Wave.Y * float(WorldMeters.Y) + Comp.Wave.W - float(FMath::Fmod(Comp.Wave.Z * TimeSeconds, UE_TWO_PI));
 		float Rel = Phase - Phase0;
 		float Amp = Comp.Amp.X * SwellGain;
 		SumC += Amp * FMath::Cos(Rel);
@@ -236,23 +242,33 @@ float USwashWaterWaves::EvaluateCnoidalHeightAt(const FVector2D& WorldMeters, fl
 
 float USwashWaterWaves::GetMaxWaveHeight() const
 {
+	if (const USwashWaterWaves* Source = Driver.Get())
+	{
+		return Source->GetMaxWaveHeight();
+	}
 	return SwellSettings.SignificantHeightMeters * 100.0f * 0.75f * SwellGain;
 }
 
 float USwashWaterWaves::GetSimpleWaveHeightAtPosition(const FVector& InPosition, float InWaterDepth, float InTime) const
 {
-	float Atten = GetWaveAttenuationFactor(InPosition, InWaterDepth, 220.0f);
-	return EvaluateCnoidalHeightAt(FVector2D(InPosition.X * 0.01f, InPosition.Y * 0.01f), InTime) * 100.0f * Atten;
+	if (const USwashWaterWaves* Source = Driver.Get())
+	{
+		return Source->GetSimpleWaveHeightAtPosition(InPosition, InWaterDepth, InTime);
+	}
+	return EvaluateCnoidalHeightAt(FVector2D(InPosition.X * 0.01f, InPosition.Y * 0.01f), SimulationTime.Get(double(InTime))) * 100.0f;
 }
 
 float USwashWaterWaves::GetWaveHeightAtPosition(const FVector& InPosition, float InWaterDepth, float InTime, FVector& OutNormal) const
 {
-	float Atten = GetWaveAttenuationFactor(InPosition, InWaterDepth, 220.0f);
+	if (const USwashWaterWaves* Source = Driver.Get())
+	{
+		return Source->GetWaveHeightAtPosition(InPosition, InWaterDepth, InTime, OutNormal);
+	}
 	FVector2D PosM(InPosition.X * 0.01f, InPosition.Y * 0.01f);
-	float Hc = EvaluateCnoidalHeightAt(PosM, InTime) * Atten;
+	float Hc = EvaluateCnoidalHeightAt(PosM, SimulationTime.Get(double(InTime)));
 	constexpr float EpsM = 0.25f;
-	float Hx = EvaluateCnoidalHeightAt(PosM + FVector2D(EpsM, 0.0f), InTime) * Atten;
-	float Hy = EvaluateCnoidalHeightAt(PosM + FVector2D(0.0f, EpsM), InTime) * Atten;
+	float Hx = EvaluateCnoidalHeightAt(PosM + FVector2D(EpsM, 0.0f), SimulationTime.Get(double(InTime)));
+	float Hy = EvaluateCnoidalHeightAt(PosM + FVector2D(0.0f, EpsM), SimulationTime.Get(double(InTime)));
 	OutNormal = FVector(-(Hx - Hc) / EpsM, -(Hy - Hc) / EpsM, 1.0f).GetSafeNormal();
 	return Hc * 100.0f;
 }

@@ -13,7 +13,8 @@
 
 bool USwashCaptureTour::ShouldCreateSubsystem(UObject* Outer) const
 {
-	return FParse::Param(FCommandLine::Get(), TEXT("SwashCaptureTour")) && Super::ShouldCreateSubsystem(Outer);
+	return (FParse::Param(FCommandLine::Get(), TEXT("SwashCaptureTour"))
+		|| FParse::Param(FCommandLine::Get(), TEXT("SwashSmokeTest"))) && Super::ShouldCreateSubsystem(Outer);
 }
 
 bool USwashCaptureTour::DoesSupportWorldType(const EWorldType::Type WorldType) const
@@ -75,7 +76,7 @@ void USwashCaptureTour::Tick(float DeltaTime)
 	const bool bSprayDemo = World && World->GetMapName().Contains(TEXT("SwashSprayDemo"));
 	const FStep* Steps = bSprayDemo ? SpraySteps : BeachSteps;
 	const int32 NumSteps = bSprayDemo ? UE_ARRAY_COUNT(SpraySteps) : UE_ARRAY_COUNT(BeachSteps);
-	if (!PC || NextStep >= NumSteps)
+	if (NextStep >= NumSteps)
 	{
 		return;
 	}
@@ -83,9 +84,32 @@ void USwashCaptureTour::Tick(float DeltaTime)
 	ASwashShoreSimulationActor* Sim = nullptr;
 	for (TActorIterator<ASwashShoreSimulationActor> It(World); It; ++It) { Sim = *It; break; }
 
+	if (!Sim || !PC || Sim->SimulatedTime <= 0)
+	{
+		if (World && World->GetTimeSeconds() > 15.0)
+		{
+			UE_LOG(LogTemp, Error, TEXT("SwashCaptureTour: simulation or player failed to start"));
+			FPlatformMisc::RequestExitWithStatus(false, 2);
+		}
+		return;
+	}
+	if (FParse::Param(FCommandLine::Get(), TEXT("SwashSmokeTest")))
+	{
+		if (Sim->SimulatedTime >= 3.0)
+		{
+			const FSwashSprayStats Spray = Sim->GetSprayStats();
+			const bool bPassed = Sim->SolidCells > 0 && !Sim->TerrainFallbackCells && Spray.Samples > 0 && Spray.Particles > 0;
+			UE_LOG(LogTemp, Display, TEXT("SwashSmokeTest: passed=%d solids=%d fallback=%d samples=%d particles=%d attempts=%d accepted=%d dropped=%d"),
+				bPassed, Sim->SolidCells, Sim->TerrainFallbackCells, Spray.Samples, Spray.Particles, Spray.LastAttempts, Spray.LastLaunches, Spray.LastDropped);
+			NextStep = NumSteps;
+			FPlatformMisc::RequestExitWithStatus(false, bPassed ? 0 : 3);
+		}
+		return;
+	}
+
 	if (StartTime < 0.0)
 	{
-		StartTime = World->GetTimeSeconds();
+		StartTime = Sim->SimulatedTime;
 		OutputDir = FPaths::ProjectSavedDir() / TEXT("SwashCaptureTour");
 		FParse::Value(FCommandLine::Get(), TEXT("SwashCaptureTourDir="), OutputDir);
 		OutputDir = FPaths::ConvertRelativePathToFull(OutputDir);
@@ -99,7 +123,7 @@ void USwashCaptureTour::Tick(float DeltaTime)
 		UE_LOG(LogTemp, Display, TEXT("SwashCaptureTour: writing to %s"), *OutputDir);
 	}
 
-	const double Elapsed = World->GetTimeSeconds() - StartTime;
+	const double Elapsed = Sim->SimulatedTime - StartTime;
 	while (NextStep < NumSteps && Elapsed >= Steps[NextStep].Time)
 	{
 		Run(Steps[NextStep++], PC, Sim);

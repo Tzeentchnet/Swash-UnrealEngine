@@ -155,13 +155,13 @@ void CS_UpdateSpectrum(uint3 Gid : SV_DispatchThreadID)
 	float c = cos(omega * TimeSeconds);
 	float s = sin(omega * TimeSeconds);
 
-	float2 hPos = ComplexMul(h0.xy, float2(c, s));
-	float2 hNeg = ComplexMul(h0.zw, float2(c, -s));
+	float2 hPos = ComplexMul(h0.xy, float2(c, -s));
+	float2 hNeg = ComplexMul(h0.zw, float2(c, s));
 	float2 hkt = hPos + hNeg;
 
-	// Choppy horizontal displacement D(k,t) = -i * (k / |k|) * h(k,t)
+	// Choppy horizontal displacement D(k,t) = +i * (k / |k|) * h(k,t)
 	float2 kNorm = (k > 1e-5f) ? (kVec / k) : float2(0.0f, 0.0f);
-	float2 iHkt = float2(hkt.y, -hkt.x); // -i * h(k,t)
+	float2 iHkt = float2(-hkt.y, hkt.x); // positive chop compresses the crest
 	float2 dxkt = iHkt * kNorm.x;
 	float2 dykt = iHkt * kNorm.y;
 
@@ -178,21 +178,18 @@ groupshared float2 GsPong[3][FFT_SIZE];
 void RunStockhamRowIFFT(uint tid, uint row, bool bVertical)
 {
 	uint2 coord = bVertical ? uint2(row, tid) : uint2(tid, row);
-	// Center k-space shift: multiply input by (-1)^tid if not shifted, or handle post-sign (-1)^(x+y).
-	// Since GetKVector shifted k=0 to N/2, multiply by (-1)^(tid) on input to unshift k=0 to index 0!
-	float unshift = ((tid & 1u) == 1u) ? -1.0f : 1.0f;
-
+	// The post-transform sign below accounts for the centered frequency grid.
 	if (bVertical)
 	{
-		GsPing[0][tid] = InTempHTex[coord].xy * unshift;
-		GsPing[1][tid] = InTempDxTex[coord].xy * unshift;
-		GsPing[2][tid] = InTempDyTex[coord].xy * unshift;
+		GsPing[0][tid] = InTempHTex[coord].xy;
+		GsPing[1][tid] = InTempDxTex[coord].xy;
+		GsPing[2][tid] = InTempDyTex[coord].xy;
 	}
 	else
 	{
-		GsPing[0][tid] = InFreqHTex[coord].xy * unshift;
-		GsPing[1][tid] = InFreqDxTex[coord].xy * unshift;
-		GsPing[2][tid] = InFreqDyTex[coord].xy * unshift;
+		GsPing[0][tid] = InFreqHTex[coord].xy;
+		GsPing[1][tid] = InFreqDxTex[coord].xy;
+		GsPing[2][tid] = InFreqDyTex[coord].xy;
 	}
 	GroupMemoryBarrierWithGroupSync();
 
@@ -200,15 +197,6 @@ void RunStockhamRowIFFT(uint tid, uint row, bool bVertical)
 	for (uint stage = 0; stage < LOG2_FFT; ++stage)
 	{
 		uint halfSize = 1u << stage;
-		uint blockMask = halfSize - 1u;
-		uint i0 = ((tid & ~blockMask) << 1u) | (tid & blockMask);
-		// Wait: Stockham indexing across 256 threads with 256 elements:
-		// Each thread computes ONE output element at index `tid`.
-		uint stride = FFT_SIZE >> (stage + 1u);
-		uint groupIdx = tid / halfSize;
-		uint offset = tid % halfSize;
-		// Standard Stockham:
-		// j = tid % halfSize, k = (tid / halfSize) % stride? Better: classic Cooley-Tukey / Stockham mapping for 1-thread-per-output:
 		uint outLo = tid & (halfSize - 1u);
 		uint outHi = (tid >> stage) >> 1u;
 		uint inA = (outHi * halfSize) + outLo;

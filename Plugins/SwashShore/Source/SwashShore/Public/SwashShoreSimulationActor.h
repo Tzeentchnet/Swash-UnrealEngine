@@ -14,6 +14,8 @@ class UMaterialParameterCollection;
 class UNiagaraComponent;
 class UNiagaraSystem;
 class USwashWaterWaves;
+class USwashShorePreset;
+class UWaterWavesBase;
 class UTextureRenderTarget2D;
 class FSwashSimulationGPUResources;
 
@@ -22,6 +24,12 @@ USTRUCT(BlueprintType)
 struct SWASHSHORE_API FSwashSprayStats
 {
 	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "Swash|Spray")
+	int32 LastAttempts = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Swash|Spray")
+	int32 LastDropped = 0;
 
 	/** Launches in the last frame read back. */
 	UPROPERTY(BlueprintReadOnly, Category = "Swash|Spray")
@@ -152,14 +160,50 @@ public:
 	bool bSimulateInEditor = true;
 
 	UPROPERTY(BlueprintReadOnly, Category = "Swash|Simulation")
-	float SimulatedTime = 0.0f;
+	double SimulatedTime = 0.0;
+
+	UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, Transient, Category = "Swash|Scene")
+	int32 SolidCells = 0;
+
+	UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, Transient, Category = "Swash|Scene")
+	int32 TerrainFallbackCells = 0;
+
+	UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, Transient, Category = "Swash|Scene")
+	bool bTerrainStale = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|Simulation")
+	bool bPaused = false;
+
+	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Swash")
+	void SingleStep() { StepSimulation(1.0f / 60.0f); }
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swash|Scene")
+	TObjectPtr<USwashShorePreset> Preset;
+
+	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Swash")
+	void ApplyPreset();
+
+#if WITH_EDITOR
+	/** Apply the plugin's Coast assets to the assigned ocean, its Water Zone and the landscape. */
+	UFUNCTION(CallInEditor, Category = "Swash")
+	void ApplyCoastMaterialsAndTargets();
+#endif
+
+	/** Explicitly install ocean-owned Swash waves, preserving the previous source for restore. */
+	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Swash")
+	void BindOceanWaves();
+
+	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Swash")
+	void RestoreOceanWaves();
+
+	static bool CanSimulate();
 
 	/** Resets water & sand to initial sea-level equilibrium on the next step. */
-	UFUNCTION(BlueprintCallable, Category = "Swash")
+	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Swash")
 	void ResetSimulation();
 
 	/** Re-samples ALandscapeProxy and actors tagged "SwashSolid" into the GPU heightfields. */
-	UFUNCTION(BlueprintCallable, Category = "Swash")
+	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Swash")
 	void CaptureTerrainAndSolids();
 
 	/** Advances the GPU simulation by DeltaSeconds (clamped for stability). */
@@ -174,7 +218,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Swash")
 	void ModifySandHeight(FVector WorldLocation, float RadiusCm = 180.0f, float DeltaCm = -35.0f);
 
-	/** Ensures all 5 output RenderTargets exist with the proper formats and resolutions. */
+	/** Ensures all 7 output RenderTargets exist with the proper formats and resolutions. */
 	UFUNCTION(BlueprintCallable, Category = "Swash")
 	void EnsureRenderTargets();
 
@@ -193,6 +237,7 @@ public:
 
 	//~ Begin AActor Interface
 	virtual void BeginPlay() override;
+	virtual void Destroyed() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void Tick(float DeltaSeconds) override;
 	virtual bool ShouldTickIfViewportsOnly() const override { return bSimulateInEditor; }
@@ -202,7 +247,14 @@ public:
 	//~ End AActor Interface
 
 private:
-	void AutoDiscoverSceneActors();
+	void DiscoverSun();
+	void ValidateSettings();
+	void PrepareRenderTargets();
+	bool CanDriveDomain();
+	bool DomainChanged() const;
+	uint32 GetSolidSignature() const;
+	void ReleaseWaveDriver();
+	void UpdateSpectrumParameters();
 	void SyncOceanWaves();
 	void EnsureSprayComponent();
 	FVector GetViewerLocation() const;
@@ -214,6 +266,25 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<USwashWaterWaves> CachedWaveAsset = nullptr;
 
+	UPROPERTY()
+	TObjectPtr<AWaterBodyOcean> BoundOcean;
+
+	UPROPERTY()
+	TObjectPtr<UWaterWavesBase> PreviousWaves;
+
+	UPROPERTY()
+	TObjectPtr<USwashWaterWaves> InstalledWaves;
+
+	TWeakObjectPtr<USwashWaterWaves> DrivenWaves;
+	TWeakObjectPtr<ALandscapeProxy> CapturedLandscape;
+	FVector CapturedOrigin = FVector::ZeroVector;
+	float CapturedExtent = 0;
+	float CapturedSeaLevel = 0;
+	double NextSceneCheck = 0;
+	uint32 CapturedSolids = 0;
+	FSwashWindSettings LastWind;
+	float LastShelfDepth = 0;
+	bool bReportedConflict = false;
 	TArray<float> CachedTerrainMeters;
 	TArray<float> CachedSolidsMeters;
 	TArray<FSwashWaterImpulse> PendingImpulses;

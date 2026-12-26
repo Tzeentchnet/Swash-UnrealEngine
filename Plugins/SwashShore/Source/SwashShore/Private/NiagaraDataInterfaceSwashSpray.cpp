@@ -61,13 +61,6 @@ namespace SwashSprayDI
 				return Owner;
 			}
 		}
-		if (UWorld* World = SystemInstance->GetWorld())
-		{
-			for (TActorIterator<ASwashShoreSimulationActor> It(World); It; ++It)
-			{
-				return *It;
-			}
-		}
 		return nullptr;
 	}
 

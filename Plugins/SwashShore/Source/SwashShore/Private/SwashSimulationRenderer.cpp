@@ -10,9 +10,7 @@
 #include "TextureResource.h"
 #include "Engine/TextureRenderTarget2D.h"
 
-#define SWASH_SHADER_MAX_IMPULSES 16
-#define SWASH_SHADER_MAX_SAND_OPS 8
-#define SWASH_SHADER_SWELL_COUNT 12
+#define SWASH_SHADER_SWELL_COUNT SwashSwellCount
 
 // ---------------------------------------------------------------------------
 // Shader Declarations
@@ -800,7 +798,7 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 
 			for (int32 Step = 0; Step < NumSubSteps; ++Step)
 			{
-				const float StepTime = Input.SimTime + float(Step) * SubDt;
+				const float StepTime = float(Step + 1 - NumSubSteps) * SubDt; // phases are wrapped at frame end
 
 				// Momentum
 				{
@@ -975,6 +973,7 @@ void FSwashSimulationRenderer::EnqueueSimulationStep(
 				{
 					GPUResources->bSprayReadbackPending = false;
 					const uint32* Counts = static_cast<const uint32*>(GPUResources->SprayReadback->Lock(sizeof(uint32)));
+					GPUResources->SprayLastAttempts.store(Counts ? Counts[0] : 0u);
 					const uint32 Launched = Counts ? FMath::Min<uint32>(Counts[0], uint32(SwashSprayLaunchCapacity)) : 0u;
 					GPUResources->SprayReadback->Unlock();
 					GPUResources->SprayLastLaunches.store(Launched);

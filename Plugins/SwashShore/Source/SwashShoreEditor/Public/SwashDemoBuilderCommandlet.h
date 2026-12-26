@@ -5,8 +5,8 @@
 #include "SwashDemoBuilderCommandlet.generated.h"
 
 /**
- * Builds MPC_SwashShore, M_SwashOcean, M_SwashBeachLandscape, M_SwashBoulder, SM_GraniteBoulder,
- * and /Game/Maps/SwashBeachDemo, then steps the live GPU simulation and captures PNG screenshots.
+ * Validates a demo by default. -BuildDemo creates an isolated new set.
+ * -RunChecks and -CaptureScreenshots require commandlet rendering.
  */
 UCLASS()
 class USwashDemoBuilderCommandlet : public UCommandlet

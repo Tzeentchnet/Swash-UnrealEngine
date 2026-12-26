@@ -7,7 +7,7 @@
 
 /**
  * Native Unreal WaterWaves implementation matching Zicore/swash's 12-component dual-storm cnoidal swell spectrum.
- * Allows AWaterBodyOcean buoyancy, queries, and offshore waves to match the GPU shallow-water boundary seamlessly.
+ * Analytic swell only. UE Water applies the depth mask after sampling.
  */
 UCLASS(BlueprintType, EditInlineNew)
 class SWASHSHORE_API USwashWaterWaves : public UWaterWaves
@@ -26,6 +26,12 @@ public:
 	/** Builds the 12 spectral wave components (1 groundswell + 11 younger JONSWAP components). */
 	void BuildSwellComponents(TArray<FSwashSwellComponent>& OutComponents) const;
 
+	const TArray<FSwashSwellComponent>& GetSwellComponents() const;
+	// When driven by the simulation, sample its clock instead of Water's independent reference time.
+	TOptional<double> SimulationTime;
+	// A transient driver leaves the ocean's authored wave settings untouched when saving or retargeting.
+	TWeakObjectPtr<USwashWaterWaves> Driver;
+
 	//~ Begin UWaterWavesBase Interface
 	virtual float GetMaxWaveHeight() const override;
 	virtual float GetWaveHeightAtPosition(const FVector& InPosition, float InWaterDepth, float InTime, FVector& OutNormal) const override;
@@ -39,7 +45,7 @@ public:
 
 private:
 	void EnsureCacheValid() const;
-	float EvaluateCnoidalHeightAt(const FVector2D& WorldMeters, float TimeSeconds) const;
+	float EvaluateCnoidalHeightAt(const FVector2D& WorldMeters, double TimeSeconds) const;
 
 	mutable TArray<FSwashSwellComponent> CachedComponents;
 	mutable uint32 CachedHash = 0;

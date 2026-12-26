@@ -8,8 +8,8 @@
 class FRHIGPUBufferReadback;
 class UTextureRenderTarget2D;
 
-/** Most spray particles one frame of surf can launch (CS_SprayEmit); NS_SwashSpray spawns as many per frame. */
-static constexpr int32 SwashSprayLaunchCapacity = 6144;
+#define SWASH_SHADER_MAX_IMPULSES 16
+#define SWASH_SHADER_MAX_SAND_OPS 8
 
 struct FSwashSimulationFrameInput
 {
@@ -92,6 +92,7 @@ public:
 	// Launch counts read back for diagnostics, a few frames late.
 	TUniquePtr<FRHIGPUBufferReadback> SprayReadback;
 	bool bSprayReadbackPending = false;
+	std::atomic<uint32> SprayLastAttempts{ 0 };
 	std::atomic<uint32> SprayLastLaunches{ 0 };
 	std::atomic<uint32> SprayPeakLaunches{ 0 };
 	std::atomic<uint64> SpraySampledLaunches{ 0 }; // sum over the frames read back
